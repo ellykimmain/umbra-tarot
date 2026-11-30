@@ -38,6 +38,8 @@ SUPABASE_URL = st.secrets["SUPABASE_URL"]
 SUPABASE_KEY = st.secrets["SUPABASE_SERVICE_ROLE_KEY"]
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
+ADMIN_EMAIL = "ellykimmain@gmail.com"
+
 
 # =========================================================
 # 사주 라이브러리
@@ -54,7 +56,6 @@ GAN_H = ['甲','乙','丙','丁','戊','己','庚','辛','壬','癸']
 ZHI_H = ['子','丑','寅','卯','辰','巳','午','未','申','酉','戌','亥']
 
 TIME_TO_ZHI = {
-    "모름": 0,
     "00:00": 0, "00:30": 0,
     "01:00": 1, "01:30": 1, "02:00": 1, "02:30": 1,
     "03:00": 2, "03:30": 2, "04:00": 2, "04:30": 2,
@@ -71,7 +72,13 @@ TIME_TO_ZHI = {
 }
 
 
-def get_saju_data(year, month, day, hour_index=0):
+def get_saju_data(year, month, day, hour_index=None):
+    """사주 3주/4주를 계산한다.
+
+    hour_index가 None이면 출생시간을 모르는 것으로 보고 시주를 만들지 않는다.
+    (시간을 모르는데 자시(子時)로 임의 배정하면 시주와 일진 해석이 모두 틀어진다.)
+    """
+
     if not SAJU_AVAILABLE:
         return None
 
@@ -87,18 +94,58 @@ def get_saju_data(year, month, day, hour_index=0):
             4: 8, 9: 8,
         }
 
-        htg = (start_map[dg.tg] + hour_index) % 10
+        saju = {
+            "year": f"{GAN_H[yg.tg]}{ZHI_H[yg.dz]}",
+            "month": f"{GAN_H[mg.tg]}{ZHI_H[mg.dz]}",
+            "day": f"{GAN_H[dg.tg]}{ZHI_H[dg.dz]}",
+            "hour": None,
+            "day_master": GAN_H[dg.tg],
+        }
+
+        if hour_index is not None and 0 <= hour_index <= 11:
+            htg = (start_map[dg.tg] + hour_index) % 10
+            saju["hour"] = f"{GAN_H[htg]}{ZHI_H[hour_index]}"
+
+        return saju
+
+    except Exception:
+        return None
+
+
+def get_daily_ganzhi(year, month, day):
+    """해당 양력 날짜의 일진(년주·월주·일주)을 계산한다."""
+
+    if not SAJU_AVAILABLE:
+        return None
+
+    try:
+        d = sxtwl.fromSolar(int(year), int(month), int(day))
+        yg, mg, dg = d.getYearGZ(), d.getMonthGZ(), d.getDayGZ()
 
         return {
             "year": f"{GAN_H[yg.tg]}{ZHI_H[yg.dz]}",
             "month": f"{GAN_H[mg.tg]}{ZHI_H[mg.dz]}",
             "day": f"{GAN_H[dg.tg]}{ZHI_H[dg.dz]}",
-            "hour": f"{GAN_H[htg]}{ZHI_H[hour_index]}",
-            "day_master": GAN_H[dg.tg],
         }
 
     except Exception:
         return None
+
+
+def format_daily_ganzhi(date_str, label="일진"):
+    """'YYYY-MM-DD' 문자열에 대한 일진 문구를 프롬프트에 넣을 형태로 만든다."""
+
+    try:
+        y, m, d = (int(part) for part in date_str.split("-"))
+    except Exception:
+        return f"[{label}] 날짜 형식을 읽지 못했습니다. 간지를 추측하지 마라."
+
+    gz = get_daily_ganzhi(y, m, d)
+
+    if not gz:
+        return f"[{label}] 계산할 수 없습니다. 간지를 추측하지 마라."
+
+    return f"[{label}] {gz['year']}년 {gz['month']}월 {gz['day']}일"
 
 
 # =========================================================
@@ -146,8 +193,9 @@ def get_vedic_data(year, month, day, hour_str, city_name):
         return f"\n[베딕 데이터: '{city_name}'의 좌표가 등록되어 있지 않습니다.]"
 
     hr, mn = 12, 0
+    time_known = hour_str != "모름"
 
-    if hour_str != "모름":
+    if time_known:
         try:
             hr, mn = map(int, hour_str.split(":"))
         except Exception:
@@ -166,6 +214,11 @@ def get_vedic_data(year, month, day, hour_str, city_name):
 
         lines = ["[베딕 점성술 (Jyotisha) 주요 행성 위치]"]
 
+        if not time_known:
+            lines[0] = (
+                "[베딕 점성술 (Jyotisha) 주요 행성 위치 · "
+                "출생시간 미상으로 정오 기준 근사값]"
+            )
         if hasattr(chart, "d1_chart") and hasattr(chart.d1_chart, "planets"):
             for p in chart.d1_chart.planets:
                 p_name = getattr(p, "celestial_body", "")
@@ -216,18 +269,31 @@ def get_numerology(year, month, day):
 def build_astrology_block(year, month, day, hour_str, birth_city):
     lines = []
 
-    zhi_idx = TIME_TO_ZHI.get(hour_str, 0)
+    # 출생시간을 모르면 시주는 계산하지 않는다(삼주 분석)
+    zhi_idx = None if hour_str == "모름" else TIME_TO_ZHI.get(hour_str)
     saju = get_saju_data(year, month, day, zhi_idx)
 
     if saju:
-        lines.append("[만세력(사주) 4주 8자]")
+        if saju["hour"]:
+            lines.append("[만세력(사주) 4주 8자]")
+            hour_line = f"시주: {saju['hour']}"
+        else:
+            lines.append("[만세력(사주) 3주 6자 · 출생시간 미상]")
+            hour_line = "시주: 모름 (삼주 분석)"
+
         lines.append(
             f"년주: {saju['year']} / "
             f"월주: {saju['month']} / "
             f"일주: {saju['day']} / "
-            f"시주: {saju['hour']} "
+            f"{hour_line} "
             f"(일간: {saju['day_master']})"
         )
+
+        if not saju["hour"]:
+            lines.append(
+                "※ 출생시간을 모르므로 시주와 시간대 기운은 언급하지 말고, "
+                "년·월·일 세 기둥만으로 해석하라. 임의로 시간을 짐작하지 마라."
+            )
     else:
         lines.append("[만세력(사주) 데이터: 계산할 수 없습니다.]")
 
@@ -297,6 +363,9 @@ def has_used_free_today(email, date_str):
 
 
 def save_free_usage(email, date_str):
+    if not email:
+        return
+
     try:
         supabase.table("free_usage").insert({
             "email": email,
@@ -308,6 +377,9 @@ def save_free_usage(email, date_str):
 
 
 def save_report_to_db(email, product_id, question, result_text):
+    if not email:
+        return
+
     try:
         supabase.table("reports").insert({
             "email": email,
@@ -318,6 +390,39 @@ def save_report_to_db(email, product_id, question, result_text):
 
     except Exception as e:
         print(f"DB Error (save_report): {e}")
+
+
+# =========================================================
+# 무료 이용 제한 (로그인 사용자: DB 1일 1회 / 게스트: 세션 1회)
+# =========================================================
+
+def free_access_error(email, date_str, label):
+    """무료 리딩을 막아야 하면 안내 문구를, 가능하면 None을 돌려준다."""
+
+    if email:
+        if email != ADMIN_EMAIL and has_used_free_today(email, date_str):
+            return (
+                f"오늘의 {label} 이용 횟수를 모두 사용했습니다. "
+                "내일 다시 시작할 수 있습니다."
+            )
+        return None
+
+    if st.session_state.get("guest_used_free"):
+        return (
+            "게스트 무료 체험은 세션당 1회입니다. "
+            "Google로 로그인하면 오늘의 무료 리딩을 이어서 이용할 수 있습니다."
+        )
+
+    return None
+
+
+def record_free_access(email, date_str):
+    """무료 리딩 1회를 기록한다. 게스트는 세션에만 기록하고 DB에는 남기지 않는다."""
+
+    if email:
+        save_free_usage(email, date_str)
+    else:
+        st.session_state["guest_used_free"] = True
 
 
 # =========================================================
@@ -460,10 +565,107 @@ st.markdown(
 
 
 # =========================================================
-# 로그인 전 화면
+# 로그인 / 게스트 체험 (첫 방문자도 로그인 없이 1회 무료)
 # =========================================================
 
-if "google_token" not in st.session_state:
+def start_guest_trial():
+    st.session_state["guest_trial_mode"] = True
+    st.session_state.pop("login_focus", None)
+
+
+def goto_login():
+    st.session_state.pop("guest_trial_mode", None)
+    st.session_state["login_focus"] = True
+
+
+def render_guest_login_cta(
+    key_suffix="main",
+    title="이 리딩을 저장하고 더 깊이 보려면",
+    body=(
+        "Google로 로그인하면 리포트가 계정에 저장되고,<br>"
+        "지정일 금전 운세(100원)와 THE RAW DEEP ANALYSIS(990원)가 열립니다."
+    ),
+):
+    st.markdown(f"""
+    <div class="raw-dark-card" style="text-align:center;">
+        <div class="raw-label" style="color:#d4af37;">SAVE YOUR READING</div>
+        <div style="font-size:1.35rem; font-weight:700; margin-top:10px;">{title}</div>
+        <p style="color:#d9d9df; line-height:1.8; margin-top:12px;">{body}</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if st.button(
+        "🔐 Google로 로그인하고 저장하기",
+        key=f"guest_login_cta_{key_suffix}",
+        use_container_width=True,
+    ):
+        goto_login()
+        st.rerun()
+
+
+def google_login_button():
+    """Google OAuth 버튼은 화면당 1번만 렌더링한다."""
+
+    # 💡 꼬여있는 인증 State 파라미터를 잡아내고 URL을 청소하는 방어 로직
+    try:
+        result = oauth2.authorize_button(
+            name="Google로 시작하기",
+            icon="https://www.google.com/favicon.ico",
+            redirect_uri=REDIRECT_URI,
+            scope="openid email profile",
+            key="google_login",
+            use_container_width=True,
+        )
+    except StreamlitOauthError:
+        st.error("로그인 세션이 만료되었거나 충돌했습니다. 화면을 정리하고 다시 시작합니다.")
+        st.query_params.clear()  # URL에 남은 이전 로그인 찌꺼기 초기화
+        time.sleep(1.5)
+        st.rerun()
+        return None
+
+    if result:
+        st.session_state["google_token"] = result.get("token")
+        st.session_state["login_focus"] = False
+        st.session_state.pop("guest_trial_mode", None)
+        st.rerun()
+
+    return result
+
+
+guest_mode = bool(st.session_state.get("guest_trial_mode", False))
+
+
+# =========================================================
+# 로그인 안내 화면 (게스트 체험 중 로그인을 누른 경우)
+# =========================================================
+
+if "google_token" not in st.session_state and not guest_mode:
+
+    if st.session_state.get("login_focus"):
+
+        st.markdown("""
+        <div class="raw-card" style="text-align:center;">
+            <div class="raw-label">SIGN IN</div>
+            <div class="raw-heading">Google로 로그인</div>
+            <p class="raw-muted">
+                로그인하면 무료 리포트가 계정에 저장되고,<br>
+                지정일 금전 운세(100원)와
+                THE RAW DEEP ANALYSIS(990원)가 열립니다.
+            </p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        google_login_button()
+
+        if st.button(
+            "로그인 없이 무료 체험 계속하기",
+            key="continue_guest_trial",
+            use_container_width=True,
+        ):
+            start_guest_trial()
+            st.rerun()
+
+        st.stop()
 
     st.markdown("""
     <div class="raw-dark-card">
@@ -544,57 +746,58 @@ if "google_token" not in st.session_state:
     st.markdown(
         "<p style='text-align:center; color:#6c757d; "
         "font-size:0.9rem;'>하루 1회 무료 SHADOW READING · "
-        "Google 로그인 후 시작</p>",
+        "로그인 없이 체험 1회 가능</p>",
         unsafe_allow_html=True,
     )
 
-    # 💡 꼬여있는 인증 State 파라미터를 잡아내고 URL을 청소하는 방어 로직
-    try:
-        result = oauth2.authorize_button(
-            name="Google로 시작하기",
-            icon="https://www.google.com/favicon.ico",
-            redirect_uri=REDIRECT_URI,
-            scope="openid email profile",
-            key="google_login",
-            use_container_width=True,
-        )
-    except StreamlitOauthError:
-        st.error("로그인 세션이 만료되었거나 충돌했습니다. 화면을 정리하고 다시 시작합니다.")
-        st.query_params.clear() # URL에 남은 이전 로그인 찌꺼기 초기화
-        time.sleep(1.5)
+    if st.button(
+        "🔮 로그인 없이 무료로 체험하기",
+        key="start_guest_trial",
+        use_container_width=True,
+    ):
+        start_guest_trial()
         st.rerun()
 
-    if result:
-        st.session_state["google_token"] = result.get("token")
-        st.rerun()
+    st.markdown(
+        "<p style='text-align:center; color:#6c757d; "
+        "font-size:0.85rem; margin:8px 0;'>또는</p>",
+        unsafe_allow_html=True,
+    )
+
+    google_login_button()
 
     st.stop()
 
 
 # =========================================================
-# 사용자 이메일 확인
+# 사용자 이메일 확인 (게스트는 이메일 없이 진행)
 # =========================================================
 
 if "user_email" not in st.session_state:
-    try:
-        headers = {
-            "Authorization":
-            f"Bearer {st.session_state['google_token']['access_token']}"
-        }
+    st.session_state["user_email"] = ""
 
-        user_info = requests.get(
-            "https://www.googleapis.com/oauth2/v1/userinfo",
-            headers=headers,
-            timeout=10,
-        ).json()
+    google_token = st.session_state.get("google_token")
 
-        st.session_state["user_email"] = user_info.get("email", "")
+    if google_token:
+        try:
+            headers = {
+                "Authorization": f"Bearer {google_token['access_token']}"
+            }
 
-    except Exception:
-        st.session_state["user_email"] = ""
+            user_info = requests.get(
+                "https://www.googleapis.com/oauth2/v1/userinfo",
+                headers=headers,
+                timeout=10,
+            ).json()
+
+            st.session_state["user_email"] = user_info.get("email", "")
+
+        except Exception:
+            st.session_state["user_email"] = ""
 
 
-user_email = st.session_state["user_email"]
+user_email = st.session_state.get("user_email", "") or ""
+is_guest = not user_email
 
 
 # =========================================================
@@ -749,6 +952,36 @@ if user_email:
         """,
         unsafe_allow_html=True,
     )
+else:
+    st.markdown("""
+    <div class="raw-card"
+         style="padding:15px 18px; margin-bottom:20px; border-left:4px solid #b7791f;">
+        <span style="color:#6c757d;">게스트 체험 모드</span><br>
+        <b style="color:#1a1a2e;">세션당 무료 리딩 1회</b>
+        <p style="color:#6c757d; font-size:0.85rem; line-height:1.6; margin:6px 0 0;">
+            결과는 저장되지 않습니다. 로그인하면 리포트 저장과 유료
+            딥 리딩이 열립니다.
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 🔐 로그인")
+    st.sidebar.caption(
+        "지금은 게스트 체험 모드입니다. 세션당 무료 리딩 1회를 쓸 수 있고, "
+        "로그인하면 리포트가 저장됩니다."
+    )
+
+    if st.session_state.get("guest_used_free"):
+        st.sidebar.warning("이번 세션의 무료 체험을 이미 사용했습니다.")
+
+    if st.sidebar.button(
+        "Google로 로그인",
+        key="sidebar_go_login",
+        use_container_width=True,
+    ):
+        goto_login()
+        st.rerun()
 
 
 country_city_map = {
@@ -761,8 +994,6 @@ country_city_map = {
     "기타": ["기타"],
 }
 
-
-ADMIN_EMAIL = "ellykimmain@gmail.com"
 
 if user_email == ADMIN_EMAIL:
     default_name = "Kim Uyoun"
@@ -1114,7 +1345,8 @@ def send_result_email(user_email, user_name, result_text, product_name):
 if selected_product_id == "FREE":
 
     def build_visual_block():
-        saju_dict = get_saju_data(int(birth_year), int(birth_month), int(birth_day), TIME_TO_ZHI.get(birth_time, 0))
+        hour_index = None if birth_time == "모름" else TIME_TO_ZHI.get(birth_time)
+        saju_dict = get_saju_data(int(birth_year), int(birth_month), int(birth_day), hour_index)
         num_data = get_numerology(int(birth_year), int(birth_month), int(birth_day))
         
         def get_zodiac(m, d):
@@ -1135,12 +1367,24 @@ if selected_product_id == "FREE":
         life_path = num_data['life_path']
         
         if not saju_dict: return ""
-            
+
+        # 출생시간을 모르면 時 자리를 꾸며내지 않고 미상으로 표기한다
+        if saju_dict.get("hour"):
+            hour_cell_html = (
+                "<div><div style=\"color:#94a3b8; font-size:0.75rem; margin-bottom:10px;\">時 (시간)</div>"
+                f"<div style=\"color:#e2e8f0; font-size:1.7rem; font-weight:bold; line-height:1.5;\">{saju_dict['hour'][0]}<br>{saju_dict['hour'][1]}</div></div>"
+            )
+        else:
+            hour_cell_html = (
+                "<div><div style=\"color:#94a3b8; font-size:0.75rem; margin-bottom:10px;\">時 (시간)</div>"
+                "<div style=\"color:#64748b; font-size:1.15rem; font-weight:bold; line-height:1.5; padding-top:4px;\">미상<br><span style=\"font-size:0.7rem; font-weight:400;\">삼주 분석</span></div></div>"
+            )
+
         return f"""
         <div style="border: 1px solid rgba(212, 175, 55, 0.2); border-radius: 8px; padding: 25px 20px; margin-bottom: 30px; background: rgba(13, 14, 18, 0.7); box-shadow: inset 0 0 20px rgba(0,0,0,0.5);">
             <div style="color: #64748b; font-size: 0.75rem; letter-spacing: 3px; margin-bottom: 20px; text-align: center; font-weight: 600;">[ EXTRACTED RAW DATA ]</div>
             <div style="display: flex; justify-content: space-around; text-align: center; font-family: 'Times New Roman', serif, '명조'; margin-bottom: 20px; border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 20px;">
-                <div><div style="color:#94a3b8; font-size:0.75rem; margin-bottom:10px;">時 (시간)</div><div style="color:#e2e8f0; font-size:1.7rem; font-weight:bold; line-height:1.5;">{saju_dict['hour'][0]}<br>{saju_dict['hour'][1]}</div></div>
+                {hour_cell_html}
                 <div><div style="color:#d4af37; font-size:0.75rem; margin-bottom:10px;">日 (본질)</div><div style="color:#d4af37; font-size:1.7rem; font-weight:bold; line-height:1.5;">{saju_dict['day'][0]}<br>{saju_dict['day'][1]}</div></div>
                 <div><div style="color:#94a3b8; font-size:0.75rem; margin-bottom:10px;">月 (환경)</div><div style="color:#e2e8f0; font-size:1.7rem; font-weight:bold; line-height:1.5;">{saju_dict['month'][0]}<br>{saju_dict['month'][1]}</div></div>
                 <div><div style="color:#94a3b8; font-size:0.75rem; margin-bottom:10px;">年 (근원)</div><div style="color:#e2e8f0; font-size:1.7rem; font-weight:bold; line-height:1.5;">{saju_dict['year'][0]}<br>{saju_dict['year'][1]}</div></div>
@@ -1171,10 +1415,14 @@ if selected_product_id == "FREE":
                 current_date = today_kst()
                 if not user_name.strip():
                     st.warning("이름 또는 닉네임을 입력하십시오."); st.stop()
-                upsert_user(user_email, user_name)
-                if user_email != ADMIN_EMAIL:
-                    if has_used_free_today(user_email, current_date):
-                        st.error("오늘의 오라클 세션은 이미 사용했습니다. 내일 다시 새로운 세션을 시작할 수 있습니다."); st.stop()
+                if user_email:
+                    upsert_user(user_email, user_name)
+                gate_error = free_access_error(user_email, current_date, "오라클 세션")
+                if gate_error:
+                    st.error(gate_error)
+                    if is_guest:
+                        render_guest_login_cta("limit_chat")
+                    st.stop()
                 astrology_data = build_astrology_block(int(birth_year), int(birth_month), int(birth_day), birth_time, birth_city)
                 
                 steps = [
@@ -1196,14 +1444,14 @@ if selected_product_id == "FREE":
                             f'{saju_visual_block}<div style="line-height: 1.8; color: #f1f5f9; font-size:0.95rem;">{text_display}</div></div>')
                         terminal_placeholder.markdown(terminal_html, unsafe_allow_html=True)
                         time.sleep(0.6)
-                        response = client.models.generate_content(model="gemini-3.6-flash", contents=prompt_text)
+                        response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt_text)
                         step_result = response.text.strip().replace("</div>", "").replace("<div>", "").replace("**", "").replace("###", "").replace(chr(10), "<br>")
                         saved_results.append((title, step_result))
                         time.sleep(0.4)
                     final_text_html = ""
                     for res_title, res_text in saved_results:
                         final_text_html += f"<strong style='color:#d4af37; font-size:1.05em;'>{res_title}</strong><br><br>{res_text}<br><br><hr style='border: 0; border-top: 1px solid rgba(212,175,55,0.2); margin: 15px 0;'><br>"
-                    save_free_usage(user_email, current_date)
+                    record_free_access(user_email, current_date)
                     st.session_state["chat_messages"] = [{"role": "assistant", "content": final_text_html}]
                     st.session_state["chat_initialized"] = True
                     st.rerun()
@@ -1216,7 +1464,9 @@ if selected_product_id == "FREE":
                 content_html = message["content"]
                 st.markdown(f'<div class="luxury-terminal"><div style="color:#d4af37; font-size:0.85rem; letter-spacing:1px; margin-bottom:20px;">[ ORACLE · SECURE CHANNEL ]</div>{saju_visual_block}<div style="line-height: 1.8; color: #f1f5f9; font-size:0.95rem;">{content_html}</div></div>', unsafe_allow_html=True)
             st.markdown("<br>", unsafe_allow_html=True)
-            if st.button("🔓 THE RAW DEEP ANALYSIS · 990원", use_container_width=True, key="go_deep_chat_wide_final"):
+            if is_guest:
+                render_guest_login_cta("chat_done")
+            elif st.button("🔓 THE RAW DEEP ANALYSIS · 990원", use_container_width=True, key="go_deep_chat_wide_final"):
                 st.session_state["checkout_product"] = "RAW_DEEP"; st.rerun()
             st.markdown("<div style='text-align: center; margin-top: 15px;'>", unsafe_allow_html=True)
             if st.button("↺ 처음부터 다시 시작하기", key="reset_session_sub_final"):
@@ -1228,10 +1478,14 @@ if selected_product_id == "FREE":
         if st.button("오늘의 RAW MONEY 확인하기", use_container_width=True):
             current_date = today_kst()
             if not user_name.strip(): st.warning("이름 또는 닉네임을 입력하십시오."); st.stop()
-            upsert_user(user_email, user_name)
-            if user_email != ADMIN_EMAIL:
-                if has_used_free_today(user_email, current_date):
-                    st.error("오늘의 오라클 세션은 이미 사용했습니다. 내일 다시 확인하십시오."); st.stop()
+            if user_email:
+                upsert_user(user_email, user_name)
+            gate_error = free_access_error(user_email, current_date, "금전 운세")
+            if gate_error:
+                st.error(gate_error)
+                if is_guest:
+                    render_guest_login_cta("limit_today")
+                st.stop()
             ph = st.empty()
             bar = st.progress(0.0)
             loading_steps = [("일진(日辰) 데이터 동기화 중...", 0.3), ("오늘의 금전 흐름과 흉살 교차 검증 중...", 0.6), ("오늘 피해야 할 손재수(損財數) 계산 중...", 1.0)]
@@ -1243,9 +1497,14 @@ if selected_product_id == "FREE":
             import random
             daily_score = random.randint(0, 99)
 
+            # 💡 [핵심 해결] 오늘의 일진을 만세력으로 직접 계산해 프롬프트에 고정합니다.
+            today_ganzhi = format_daily_ganzhi(current_date, "오늘 일진")
+
             today_prompt = f"""
 당신은 THE RAW TAROT의 오라클이다.
 오늘({current_date}) 하루 동안 내담자의 '돈과 현실'에 어떤 일이 벌어질지만 냉정하게 분석하라.
+{today_ganzhi}
+※ 위 일진은 만세력으로 이미 계산된 값이다. 날짜의 간지를 짐작하거나 다른 값으로 바꾸지 말고, 이 일진을 기준으로만 해석하라.
 한자 사용을 금지하고(예: 甲辰 대신 거대한 나무), "~형국입니다", "~겁니다" 등의 단호한 점사 화법을 사용하라.
 
 [내담자 데이터] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n{astrology_data}
@@ -1266,7 +1525,7 @@ if selected_product_id == "FREE":
 """
             ph.info("🌌 오늘의 금전 기운을 추출하고 있습니다...")
             try:
-                response = client.models.generate_content(model="gemini-3.6-flash", contents=today_prompt)
+                response = client.models.generate_content(model="gemini-2.5-flash", contents=today_prompt)
                 bar.empty(); ph.empty()
                 result_text = response.text.strip()
                 score = extract_section(result_text, "@SCORE@", "@SAJU@").strip()
@@ -1296,7 +1555,9 @@ if selected_product_id == "FREE":
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
-                save_free_usage(user_email, current_date)
+                record_free_access(user_email, current_date)
+                if is_guest:
+                    render_guest_login_cta("today_done")
             except Exception as e:
                 ph.empty(); st.error(f"운세 생성 중 오류가 발생했습니다: {e}")
 
@@ -1331,10 +1592,14 @@ if selected_product_id == "FREE":
         if st.button("오늘의 SHADOW READING 시작하기"):
             current_date = today_kst()
             if not user_name.strip(): st.warning("이름 또는 닉네임을 입력하십시오."); st.stop()
-            upsert_user(user_email, user_name)
-            if user_email != ADMIN_EMAIL:
-                if has_used_free_today(user_email, current_date):
-                    st.error("오늘의 무료 SHADOW READING은 이미 사용했습니다. 내일 다시 새로운 리딩을 시작할 수 있습니다."); st.stop()
+            if user_email:
+                upsert_user(user_email, user_name)
+            gate_error = free_access_error(user_email, current_date, "무료 SHADOW READING")
+            if gate_error:
+                st.error(gate_error)
+                if is_guest:
+                    render_guest_login_cta("limit_shadow")
+                st.stop()
             ph = st.empty()
             bar = st.progress(0.0)
             loading_steps = [("🌌 운명 데이터 동기화 중...", 0.2), ("🪐 사주 명식과 수비학 구조 교차 분석 중...", 0.4), ("☽ 베딕 점성술 행성 배치 대조 중...", 0.6), ("🎴 타로 덱에서 운명의 카드를 뽑는 중...", 0.8), ("⚡ 카드를 뒤집어 오늘의 그림자를 조합하는 중...", 0.95)]
@@ -1346,21 +1611,25 @@ if selected_product_id == "FREE":
             bar.progress(1.0)
             ph.info("🌌 오라클 엔진 가동 중... 교차 검증을 마치고 리포트를 조립하고 있습니다. (약 5~10초 소요)")
             try:
-                response = client.models.generate_content(model="gemini-3.6-flash", contents=prompt)
+                response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
                 bar.empty(); ph.empty()
                 result_text = response.text.strip()
                 st.success("오늘의 SHADOW READING이 완성되었습니다.")
                 saju_html = build_visual_block()
                 if saju_html: st.markdown(saju_html, unsafe_allow_html=True)
                 display_free_result(result_text, drawn_keys)
-                save_free_usage(user_email, current_date)
-                save_report_to_db(user_email, "FREE", user_question, result_text)
-                if send_result_email(user_email, user_name, result_text, "무료 SHADOW READING"):
-                    st.caption("리딩 결과를 이메일로도 보내드렸습니다.")
+                record_free_access(user_email, current_date)
+                if user_email:
+                    save_report_to_db(user_email, "FREE", user_question, result_text)
+                    if send_result_email(user_email, user_name, result_text, "무료 SHADOW READING"):
+                        st.caption("리딩 결과를 이메일로도 보내드렸습니다.")
+                else:
+                    render_guest_login_cta("shadow_done")
                 st.markdown("---")
-                st.markdown('<div class="raw-dark-card" style="text-align:center;"><div class="raw-label" style="color:#d4af37;">GO DEEPER</div><div style="font-size:1.45rem; font-weight:700; margin-top:8px;">여기서부터 THE RAW입니다.</div><p style="color:#d9d9df; line-height:1.8; margin-top:12px;">무료 리딩은 지금의 핵심 그림자를 보여줍니다.<br>DEEP ANALYSIS에서는 돈의 구조, 교차검증, 현실 전략과 흐름을 더 깊게 분석합니다.</p><div class="deep-price" style="color:#f3e5ab; margin-top:15px;">990원</div><div style="color:#aaa; font-size:0.85rem; margin-top:5px;">1회성 · 결제 연동 전 테스트 모드</div></div>', unsafe_allow_html=True)
-                if st.button("🔓 THE RAW DEEP ANALYSIS · 990원", key="go_deep"):
-                    st.session_state["checkout_product"] = "RAW_DEEP"; st.rerun()
+                if not is_guest:
+                    st.markdown('<div class="raw-dark-card" style="text-align:center;"><div class="raw-label" style="color:#d4af37;">GO DEEPER</div><div style="font-size:1.45rem; font-weight:700; margin-top:8px;">여기서부터 THE RAW입니다.</div><p style="color:#d9d9df; line-height:1.8; margin-top:12px;">무료 리딩은 지금의 핵심 그림자를 보여줍니다.<br>DEEP ANALYSIS에서는 돈의 구조, 교차검증, 현실 전략과 흐름을 더 깊게 분석합니다.</p><div class="deep-price" style="color:#f3e5ab; margin-top:15px;">990원</div><div style="color:#aaa; font-size:0.85rem; margin-top:5px;">1회성 · 결제 연동 전 테스트 모드</div></div>', unsafe_allow_html=True)
+                    if st.button("🔓 THE RAW DEEP ANALYSIS · 990원", key="go_deep"):
+                        st.session_state["checkout_product"] = "RAW_DEEP"; st.rerun()
             except Exception as e:
                 ph.empty(); st.error(f"리딩 생성 중 오류가 발생했습니다: {str(e)}")
 
@@ -1370,6 +1639,33 @@ if selected_product_id == "FREE":
 # =========================================================
 
 else:
+    # 유료 리딩은 로그인 사용자만 진행한다
+    if not user_email:
+        st.markdown("""
+        <div class="raw-card" style="text-align:center;">
+            <div class="raw-label">SIGN IN REQUIRED</div>
+            <div class="raw-heading">유료 리딩은 Google 로그인이 필요합니다</div>
+            <p class="raw-muted">
+                로그인하면 결제한 리포트가 계정에 저장되고
+                이메일로도 받을 수 있습니다.
+            </p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        render_guest_login_cta(
+            "paid_gate",
+            title="로그인하고 유료 리딩을 시작하십시오",
+            body="무료로 본 리딩은 저장되지 않습니다.<br>"
+                 "로그인하면 지금까지의 리포트와 유료 리딩이 이어집니다.",
+        )
+
+        if st.button("무료 체험으로 돌아가기", key="back_to_free", use_container_width=True):
+            st.session_state.pop("checkout_product", None)
+            st.session_state["checkout_product"] = "FREE"
+            st.rerun()
+
+        st.stop()
+
     if selected_product_id == "RAW_DATE":
         target_date_str = st.session_state.get("target_date_str", today_kst())
         
@@ -1415,10 +1711,15 @@ else:
                 # 💡 [핵심 해결] 파이썬이 직접 0~99 사이의 역동적인 점수를 생성합니다.
                 import random
                 target_score = random.randint(0, 99)
+
+                # 💡 [핵심 해결] 지정일의 일진을 만세력으로 직접 계산해 프롬프트에 고정합니다.
+                target_ganzhi = format_daily_ganzhi(target_date_str, "지정일 일진")
                 
                 target_prompt = f"""
 당신은 THE RAW TAROT의 오라클이다.
 내담자가 지정한 날짜({target_date_str}) 하루 동안 '돈과 현실'에 어떤 일이 벌어질지만 냉정하게 분석하라.
+{target_ganzhi}
+※ 위 일진은 만세력으로 이미 계산된 값이다. 날짜의 간지를 짐작하거나 다른 값으로 바꾸지 말고, 이 일진을 기준으로만 해석하라.
 한자 사용을 금지하고(예: 甲辰 대신 거대한 나무), "~형국입니다", "~겁니다" 등의 단호한 점사 화법을 사용하라.
 
 [내담자 데이터] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n{astrology_data}
@@ -1440,7 +1741,7 @@ else:
                 ph.info(f"🌌 {target_date_str}의 금전 기운을 추출하고 있습니다...")
                 
                 try:
-                    response = client.models.generate_content(model="gemini-3.6-flash", contents=target_prompt)
+                    response = client.models.generate_content(model="gemini-2.5-flash", contents=target_prompt)
                     bar.empty(); ph.empty()
                     result_text = response.text.strip()
                     
@@ -1528,7 +1829,7 @@ else:
                 ph.info("🌌 THE RAW 오라클 엔진 가동 중... 가장 깊은 진실을 추출하고 있습니다. (약 10~15초 소요)")
 
                 try:
-                    response = client.models.generate_content(model="gemini-3.6-flash", contents=prompt)
+                    response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
                     bar.empty(); ph.empty()
                     result_text = response.text.strip()
                     
