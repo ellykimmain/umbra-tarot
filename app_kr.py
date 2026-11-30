@@ -2,6 +2,7 @@ import smtplib
 import html
 import os
 import random
+import re
 import time
 import requests
 
@@ -70,6 +71,168 @@ TIME_TO_ZHI = {
     "21:00": 11, "21:30": 11, "22:00": 11, "22:30": 11,
     "23:00": 0, "23:30": 0,
 }
+
+# 오행 매핑 (천간 10 / 지지 12)
+STEM_ELEMENT = ["목", "목", "화", "화", "토", "토", "금", "금", "수", "수"]
+BRANCH_ELEMENT = ["수", "토", "목", "목", "토", "화", "화", "토", "금", "금", "토", "수"]
+ELEMENT_ORDER = ["목", "화", "토", "금", "수"]
+
+# 상생(生) / 상극(剋) 관계: A 기운이 B 기운을 살린다 / 누른다
+SAENG = {"목": "화", "화": "토", "토": "금", "금": "수", "수": "목"}
+GEUK = {"목": "토", "토": "수", "수": "화", "화": "금", "금": "목"}
+
+# 지지 관계: 충(정면 충돌) / 육합(묶여 합을 이룸)
+ZHI_CHUNG = {
+    0: 6, 6: 0, 1: 7, 7: 1, 2: 8, 8: 2,
+    3: 9, 9: 3, 4: 10, 10: 4, 5: 11, 11: 5,
+}
+ZHI_YUKHAP = {
+    0: 1, 1: 0, 2: 11, 11: 2, 3: 10, 10: 3,
+    4: 9, 9: 4, 5: 8, 8: 5, 6: 7, 7: 6,
+}
+
+
+def zhi_relation_text(zhi_a, zhi_b):
+    """두 지지의 관계를 우리말로 돌려준다(충/육합/없음)."""
+
+    if ZHI_CHUNG.get(zhi_a) == zhi_b:
+        return "충(정면으로 부딪히는 기운)"
+
+    if ZHI_YUKHAP.get(zhi_a) == zhi_b:
+        return "육합(서로 묶여 합을 이루는 기운)"
+
+    return None
+
+
+def get_element_profile(saju):
+    """사주 간지의 오행 분포를 센다(6자 또는 8자).
+
+    천간·지지를 같은 무게로 단순 계수한다. 강약을 판정하는 정밀한
+    득령·득지 계산이 아니라, 과다/결핍 오행을 드러내는 용도다.
+    """
+
+    if not saju:
+        return None
+
+    pillars = [saju["year"], saju["month"], saju["day"]]
+
+    if saju.get("hour"):
+        pillars.append(saju["hour"])
+
+    counts = {element: 0 for element in ELEMENT_ORDER}
+
+    try:
+        for pillar in pillars:
+            stem, branch = pillar[0], pillar[1]
+
+            if stem in GAN_H:
+                counts[STEM_ELEMENT[GAN_H.index(stem)]] += 1
+
+            if branch in ZHI_H:
+                counts[BRANCH_ELEMENT[ZHI_H.index(branch)]] += 1
+
+    except Exception:
+        return None
+
+    total = sum(counts.values())
+
+    if total == 0:
+        return None
+
+    top_count = max(counts.values())
+
+    return {
+        "counts": counts,
+        "total": total,
+        "dominant": [e for e in ELEMENT_ORDER if counts[e] == top_count],
+        "excess": [e for e in ELEMENT_ORDER if counts[e] >= 3],
+        "missing": [e for e in ELEMENT_ORDER if counts[e] == 0],
+    }
+
+
+def format_element_line(profile):
+    """오행 분포를 프롬프트용 한 줄로 만든다."""
+
+    if not profile:
+        return ""
+
+    counts = profile["counts"]
+    head = " · ".join(f"{e} {counts[e]}" for e in ELEMENT_ORDER)
+
+    notes = []
+
+    if profile["excess"]:
+        notes.append(f"{'·'.join(profile['excess'])} 기운 과다")
+
+    if profile["missing"]:
+        notes.append(f"{'·'.join(profile['missing'])} 기운 결핍")
+
+    if not profile["excess"] and not profile["missing"]:
+        if len(profile["dominant"]) == 1 and counts[profile["dominant"][0]] >= 2:
+            notes.append(f"{profile['dominant'][0]} 기운이 상대적으로 강함")
+        else:
+            notes.append("다섯 기운이 비교적 고르게 퍼져 있음")
+
+    return f"({profile['total']}자 기준) {head} → {' / '.join(notes)}"
+
+
+def get_seun_lines(saju, date_str=None):
+    """해당 날짜가 속한 세운(그 해의 기둥)과 명식 일지·월지의 관계를 만든다."""
+
+    if not SAJU_AVAILABLE or not saju:
+        return []
+
+    try:
+        if date_str:
+            y, m, d = (int(part) for part in date_str.split("-"))
+        else:
+            today = now_kst()
+            y, m, d = today.year, today.month, today.day
+
+        day = sxtwl.fromSolar(y, m, d)
+        yg = day.getYearGZ()
+
+        seun_stem = GAN_H[yg.tg]
+        seun_zhi = ZHI_H[yg.dz]
+
+        day_zhi_idx = ZHI_H.index(saju["day"][1])
+        month_zhi_idx = ZHI_H.index(saju["month"][1])
+
+        lines = [f"[{y}년 세운] {seun_stem}{seun_zhi}"]
+
+        for label, idx in (
+            (f"일지 {saju['day'][1]}", day_zhi_idx),
+            (f"월지 {saju['month'][1]}", month_zhi_idx),
+        ):
+            relation = zhi_relation_text(yg.dz, idx)
+
+            if relation:
+                lines.append(f"- 세운의 {seun_zhi} 기운과 {label}: {relation}")
+            else:
+                lines.append(f"- 세운의 {seun_zhi} 기운과 {label}: 직접적인 충·합은 없음")
+
+        day_master_element = STEM_ELEMENT[GAN_H.index(saju["day_master"])]
+        seun_element = STEM_ELEMENT[yg.tg]
+
+        if seun_element == day_master_element:
+            stem_note = "같은 기운이 겹쳐 힘이 세지는 해"
+        elif SAENG.get(seun_element) == day_master_element:
+            stem_note = "세운의 기운이 일간을 살려 밀어주는 해"
+        elif SAENG.get(day_master_element) == seun_element:
+            stem_note = "일간의 기운이 새어 나가 체력이 분산되는 해"
+        elif GEUK.get(seun_element) == day_master_element:
+            stem_note = "세운의 기운이 일간을 눌러 압박이 들어오는 해"
+        else:
+            stem_note = "일간이 세운의 기운을 눌러 통제하는 해"
+
+        lines.append(
+            f"- 세운 천간의 {seun_element} 기운과 일간의 {day_master_element} 기운: {stem_note}"
+        )
+
+        return lines
+
+    except Exception:
+        return []
 
 
 def get_saju_data(year, month, day, hour_index=None):
@@ -185,6 +348,150 @@ CITY_COORDS = {
 }
 
 
+SIGN_KR = {
+    "Aries": "양자리",
+    "Taurus": "황소자리",
+    "Gemini": "쌍둥이자리",
+    "Cancer": "게자리",
+    "Leo": "사자자리",
+    "Virgo": "처녀자리",
+    "Libra": "천칭자리",
+    "Scorpio": "전갈자리",
+    "Sagittarius": "사수자리",
+    "Capricorn": "염소자리",
+    "Aquarius": "물병자리",
+    "Pisces": "물고기자리",
+}
+
+DASHA_KR = {
+    "Sun": "태양",
+    "Moon": "달",
+    "Mars": "화성",
+    "Mercury": "수성",
+    "Jupiter": "목성",
+    "Venus": "금성",
+    "Saturn": "토성",
+    "Rahu": "라후",
+    "Ketu": "케투",
+}
+
+
+def _sign_label(name):
+    """영문 별자리 이름을 '사수자리(Sagittarius)' 형태로 바꾼다."""
+
+    if not name:
+        return ""
+
+    kr = SIGN_KR.get(name)
+
+    return f"{kr}({name})" if kr else name
+
+
+def _dasha_label(name):
+    """다샤 지배성을 '수성(Mercury)' 형태로 바꾼다."""
+
+    if not name:
+        return ""
+
+    kr = DASHA_KR.get(name)
+
+    return f"{kr}({name})" if kr else name
+
+
+def _fmt_date(value):
+    """dasha 기간의 datetime/문자열을 YYYY-MM-DD로 정리한다."""
+
+    try:
+        return value.strftime("%Y-%m-%d")
+    except Exception:
+        return str(value)[:10] if value else ""
+
+
+def extract_current_dasha(chart):
+    """현재 진행 중인 비므쇼타리 다샤(대운/소운)를 안전하게 뽑아낸다."""
+
+    try:
+        dashas = getattr(chart, "dashas", None)
+        current = getattr(dashas, "current", None) or {}
+        mahadashas = current.get("mahadashas", {}) or {}
+
+        if not mahadashas:
+            return None
+
+        maha_lord = next(iter(mahadashas))
+        maha = mahadashas.get(maha_lord) or {}
+
+        result = {
+            "maha": maha_lord,
+            "maha_start": _fmt_date(maha.get("start")),
+            "maha_end": _fmt_date(maha.get("end")),
+            "antar": None,
+        }
+
+        antardashas = maha.get("antardashas", {}) or {}
+
+        if antardashas:
+            antar_lord = next(iter(antardashas))
+            antar = antardashas.get(antar_lord) or {}
+            result.update({
+                "antar": antar_lord,
+                "antar_start": _fmt_date(antar.get("start")),
+                "antar_end": _fmt_date(antar.get("end")),
+            })
+
+        return result
+
+    except Exception:
+        return None
+
+
+def extract_lagna(chart):
+    """상승궁(라그나) 별자리와 도수를 안전하게 뽑아낸다."""
+
+    try:
+        houses = getattr(chart.d1_chart, "houses", None)
+
+        if not houses:
+            return None
+
+        ascendant = houses[0]
+
+        return {
+            "sign": getattr(ascendant, "sign", None),
+            "degrees": getattr(ascendant, "sign_degrees", None),
+            "nakshatra": getattr(ascendant, "nakshatra", None),
+            "pada": getattr(ascendant, "pada", None),
+        }
+
+    except Exception:
+        return None
+
+
+def extract_moon_nakshatra(chart):
+    """달의 별자리·나크샤트라·파다를 안전하게 뽑아낸다."""
+
+    result = {"sign": None, "nakshatra": None, "pada": None}
+
+    try:
+        for planet in chart.d1_chart.planets:
+            if getattr(planet, "celestial_body", "") == "Moon":
+                result["sign"] = getattr(planet, "sign", None)
+                result["nakshatra"] = getattr(planet, "nakshatra", None)
+                result["pada"] = getattr(planet, "pada", None)
+                break
+
+    except Exception:
+        pass
+
+    if not result["nakshatra"]:
+        try:
+            result["nakshatra"] = getattr(chart.panchanga, "nakshatra", None)
+        except Exception:
+            pass
+
+    return result if result["nakshatra"] else None
+
+
 def get_vedic_data(year, month, day, hour_str, city_name):
     if not VEDIC_AVAILABLE:
         return "\n[베딕 데이터: 현재 계산 라이브러리를 사용할 수 없습니다.]"
@@ -230,6 +537,69 @@ def get_vedic_data(year, month, day, hour_str, city_name):
         if len(lines) == 1:
             return "[베딕 데이터: 행성 위치를 읽지 못했습니다.]"
 
+        # ── 심화: 상승궁 · 달의 나크샤트라 · 현행 다샤 ──────────────────
+        extra = ["[베딕 점성술 심화]"]
+
+        lagna = extract_lagna(chart)
+
+        if lagna and lagna.get("sign"):
+            lagna_line = f"- 상승궁(Lagna): {_sign_label(lagna['sign'])}"
+
+            if lagna.get("degrees") is not None:
+                try:
+                    lagna_line += f" {float(lagna['degrees']):.1f}°"
+                except Exception:
+                    pass
+
+            if lagna.get("nakshatra"):
+                lagna_line += f" · {lagna['nakshatra']}"
+
+                if lagna.get("pada"):
+                    lagna_line += f" {lagna['pada']}파다"
+
+            extra.append(lagna_line)
+
+        moon = extract_moon_nakshatra(chart)
+
+        if moon and moon.get("nakshatra"):
+            moon_line = f"- 달의 나크샤트라: {moon['nakshatra']}"
+
+            if moon.get("pada"):
+                moon_line += f" {moon['pada']}파다"
+
+            if moon.get("sign"):
+                moon_line += f" (달의 별자리: {_sign_label(moon['sign'])})"
+
+            extra.append(moon_line)
+
+        dasha = extract_current_dasha(chart)
+
+        if dasha and dasha.get("maha"):
+            dasha_line = (
+                f"- 현행 비므쇼타리 다샤: {_dasha_label(dasha['maha'])} 대주기"
+            )
+
+            if dasha.get("maha_start") and dasha.get("maha_end"):
+                dasha_line += f" {dasha['maha_start']}~{dasha['maha_end']}"
+
+            if dasha.get("antar"):
+                dasha_line += f" / {_dasha_label(dasha['antar'])} 소주기"
+
+                if dasha.get("antar_end"):
+                    dasha_line += f"({dasha['antar_start']}~{dasha['antar_end']})"
+
+            extra.append(dasha_line)
+
+        if len(extra) > 1:
+            if not time_known:
+                extra.append(
+                    "※ 상승궁과 다샤는 출생시간 미상으로 정오 기준 근사값이므로 "
+                    "확정된 사실처럼 단정하지 말고 '경향'으로만 언급하라."
+                )
+
+            lines.append("")
+            lines.extend(extra)
+
         return "\n".join(lines)
 
     except Exception:
@@ -266,7 +636,9 @@ def get_numerology(year, month, day):
 # 통합 점술 데이터
 # =========================================================
 
-def build_astrology_block(year, month, day, hour_str, birth_city):
+def build_astrology_block(
+    year, month, day, hour_str, birth_city, seun_date=None
+):
     lines = []
 
     # 출생시간을 모르면 시주는 계산하지 않는다(삼주 분석)
@@ -288,6 +660,22 @@ def build_astrology_block(year, month, day, hour_str, birth_city):
             f"{hour_line} "
             f"(일간: {saju['day_master']})"
         )
+
+        element_profile = get_element_profile(saju)
+        element_line = format_element_line(element_profile)
+
+        if element_line:
+            lines.append(element_line)
+            lines.append(
+                "※ 결핍된 오행은 내담자가 평생 스스로 채워야 하는 빈 자리, "
+                "과다한 오행은 지나쳐서 도리어 일을 그르치는 기운으로 읽어라."
+            )
+
+        seun_lines = get_seun_lines(saju, seun_date)
+
+        if seun_lines:
+            lines.append("")
+            lines.extend(seun_lines)
 
         if not saju["hour"]:
             lines.append(
@@ -558,10 +946,21 @@ st.markdown(
 )
 
 st.markdown(
-    "<p class='sub-title'>당신을 직시하십시오. "
+    "<p class='sub-title' style='margin-bottom:12px;'>당신을 직시하십시오. "
     "당신이 외면해온 진실을 마주할 시간입니다.</p>",
     unsafe_allow_html=True,
 )
+
+st.markdown("""
+<p style="text-align:center; margin-bottom:30px;">
+    <span style="display:inline-block; border:1px solid rgba(183,121,31,0.45);
+                 color:#8a5a12; background:#fdf7e6; font-size:0.76rem;
+                 font-weight:700; letter-spacing:1.2px; padding:6px 15px;
+                 border-radius:20px;">
+        사주 × 베딕 점성술 × 수비학 × 타로 · 4중 교차 검증 오라클
+    </span>
+</p>
+""", unsafe_allow_html=True)
 
 
 # =========================================================
@@ -625,6 +1024,7 @@ def google_login_button():
 
     if result:
         st.session_state["google_token"] = result.get("token")
+        st.session_state.pop("user_email", None)  # 로그인 후 이메일을 다시 조회한다
         st.session_state["login_focus"] = False
         st.session_state.pop("guest_trial_mode", None)
         st.rerun()
@@ -677,8 +1077,8 @@ if "google_token" not in st.session_state and not guest_mode:
         </div>
         <div style="color:#d9d9df; line-height:1.8; margin-top:12px;">
             타로 한 장의 의미만 설명하지 않습니다.<br>
-            생년월일과 출생지에서 계산된 데이터를 바탕으로
-            사주 · 수비학 · 베딕 점성술 · 타로를 교차해서 읽습니다.
+            사주 · 베딕 점성술 · 수비학 · 타로 — 서로 다른 네 체계를 계산해
+            4중으로 교차 검증하고, 네 체계가 같은 결론을 가리키는 지점만 남깁니다.
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -1117,6 +1517,11 @@ def build_prompt(
 
     if product_id == "FREE":
         output_format = """
+@VERDICT@
+> **[한 줄 판결]** 
+내담자가 그대로 캡처해 스레드나 인스타에 올릴 수 있는 단 한 문장. 45자 내외로 짧고 날카롭게, 시기나 행동·대상 중 최소 하나를 반드시 넣어라. "운이 좋습니다" 같은 추상어 금지, 물음표로 끝내지 말고 단정하라.
+예: 지금 벌이를 늘리려 애쓰지 말고, 이번 달 들어오는 문서 한 장으로 판을 뒤집어라.
+
 @INTRO@
 기계적인 인사를 생략하고, 내담자의 질문과 명식의 기운을 꿰뚫으며 단호하게 시작하라. 
 [경고] 내담자가 "~하는 게 맞을까?"라고 진로나 새로운 시작을 물었을 때, 이미 그 일을 하며 고통받고 있다고 멋대로 넘겨짚어 "그동안 ~하느라 고생했다", "사표를 던져라" 식의 소설을 절대 쓰지 마라. 질문에 주어진 상황 내에서만 기운의 득실을 진단하라. (3~4문장)
@@ -1132,6 +1537,10 @@ def build_prompt(
 세 번째 카드가 보여주는 시기적 흐름과 돌파구.
 "하반기로 갈수록 막혔던 금전이 풀린다", "지금 씨를 뿌린 투자는 연말에 가서야 성과가 난다" 등 구체적인 시기와 보상을 예측하는 화법을 써라. "낙담하지 마십시오" 같은 위로의 말은 절대 쓰지 마라. (4문장 내외)
 
+@CROSS@
+[사주 · 베딕 · 수비학 · 타로 4중 교차 검증]
+네 체계가 서로 다른 언어로 같은 결론을 말하고 있는 지점을 짚어라. 각 체계마다 근거가 된 실제 데이터(오행의 과다·결핍, 세운의 충·합, 베딕 상승궁과 달의 나크샤트라·현행 다샤, 운명수·올해의 수, 뽑힌 카드)를 한 줄씩 명시하라. 네 줄을 쓴 뒤 마지막 한 문장은 "그래서 지금 무엇을 해야 하는가"로 수렴시켜라. 억지로 네 체계를 다 끌어다 붙이지 말고, 실제로 같은 방향을 가리키는 것만 골라라. (5~6문장)
+
 @CONCLUSION@
 전체를 4~5문장으로 종합하라.
 1. 당장 멈춰야 할 행동 1가지.
@@ -1142,15 +1551,25 @@ def build_prompt(
 
     else:
         output_format = """
+@VERDICT@
+> **[한 줄 판결]** 
+내담자가 그대로 캡처해 올릴 수 있는 단 한 문장. 45자 내외로 짧고 날카롭게, 이 사람의 돈그릇과 시기를 한 문장에 묶어라. 추상어와 위로 금지, 물음표로 끝내지 말고 단정하라.
+
 @INTRO@
 전체 데이터를 훑어본 뒤, 질문에 대한 결론부터 묵직하게 던져라.
 [경고] 내담자가 언급하지 않은 현재 직업 상태나 과거의 고생을 멋대로 지어내지 마라. 새로운 시작이나 면접을 앞둔 사람에게 "그동안 그곳에서 고생했다"라고 헛다리 짚는 실수를 엄격히 금지한다. (5~6문장)
 
 @MONEY@
-금전과 사업의 운기를 해부하라. "그동안 노력한 만큼 금전을 거둬들이지 못했겠지만, 하반기부터는 막혔던 물꼬가 트인다" 식의 시기적 흐름을 짚어라. 돈을 갉아먹는 진짜 이유와 앞으로 돈이 들어올 구멍을 정확히 진단하라. (6~8문장)
+금전과 사업의 운기를 해부하라. "그동안 노력한 만큼 금전을 거둬들이지 못했겠지만, 하반기부터는 막혔던 물꼬가 트인다" 식의 시기적 흐름을 짚어라. 돈을 갉아먹는 진짜 이유와 앞으로 돈이 들어올 구멍을 정확히 진단하라. 오행의 과다·결핍과 올해 세운의 충·합을 근거로 반드시 연결하라. (6~8문장)
 
 @CROSSCHECK@
-사주, 수비학, 타로의 기운이 충돌하거나 일치하는 지점을 찾아내라. (6~8문장)
+[사주 · 베딕 · 수비학 · 타로 4중 교차 검증]
+네 체계를 하나씩 키워드로 세운 뒤, 같은 결론으로 모이는 지점과 서로 어긋나는 지점을 분리해 보여라.
+- 사주: 오행 과다·결핍, 세운과 일지·월지의 충·합, 일간의 강약
+- 베딕: 상승궁, 달의 나크샤트라, 현행 다샤의 대주기·소주기
+- 수비학: 운명수와 올해의 수
+- 타로: 5장이 한 방향으로 말하는 상 (반복되는 상이 있으면 반드시 짚어라)
+세 체계 이상이 같은 결론을 가리키면 "이건 우연이 아닙니다"라고 단정하고, 어긋나는 하나는 왜 해석이 갈리는지 냉정하게 밝혀라. (7~9문장)
 
 @CARDS@
 5장의 카드를 현실의 금전, 투자, 구설, 문서운, 인덕과 직결시켜 해석하라. (각 2~3문장)
@@ -1159,7 +1578,7 @@ def build_prompt(
 현실에서 당장 해야 할 행동을 지시하라. "주변 사람 말 듣지 말고 본인 결단력으로 밀어붙여야 성과가 난다는 겁니다." (6~8문장)
 
 @TIMING@
-투자, 이동, 이직, 인간관계에 있어 움직여야 할 시기와 납작 엎드려야 할 시기를 짚어라. (4~6문장)
+투자, 이동, 이직, 인간관계에 있어 움직여야 할 시기와 납작 엎드려야 할 시기를 짚어라. 올해 세운과 베딕 다샤의 남은 기간을 근거로 날짜를 제시하라. (4~6문장)
 
 @CONCLUSION@
 [핵심] 마지막 문장은 본인의 기운을 되돌아볼 수 있는 짧고 묵직한 화두로 끝내되, 내담자가 질문에 쓰지 않은 구체적인 상황(보증금 떼임, 사기, 특정 서류 등)을 지어내어 넘겨짚는 소설을 쓰지 마라.
@@ -1185,6 +1604,7 @@ def build_prompt(
 3. 영업은 시스템이 알아서 하므로 당신의 입으로 결제나 추가 상담을 유도하지 마라.
 4. [핵심] 내담자가 질문에 특정한 날짜(예: 10월 8일), 사건(소송, 퇴거, 계약 만료 등), 금액을 명시했다면, 이는 내담자가 임의로 바꿀 수 없는 '법적/현실적 데드라인'일 확률이 높다. 절대로 "고집을 버리고 날짜를 미루어라", "마음을 편히 가져라" 식의 비현실적이고 한가한 조언을 하지 마라.
 5. 피할 수 없는 날짜와 상황이 주어졌다면, 그 정해진 벼랑 끝 상황 안에서 어떤 기운(특정 성씨, 방위, 시간대)을 활용해 타격(관재수, 손재수)을 최소화하고 돌파할 것인지 날카롭고 현실적인 생존 전략을 제시하라.
+6. [4중 교차 검증] 이 서비스의 무기는 사주·베딕 점성술·수비학·타로 네 체계의 교차 검증이다. 각 체계를 말할 때는 반드시 실제로 계산된 점술 데이터(오행 분포·세운·상승궁·나크샤트라·다샤·운명수·뽑힌 카드)를 근거로 대라. 데이터에 없는 별자리·행성·수치를 만들어내면 즉시 신뢰가 무너진다.
 
 ==================================================================
 [현재 날짜]
@@ -1240,12 +1660,51 @@ def display_card(card_name, title=None):
 def safe_html_text(text):
     return html.escape(text or "").replace("\n", "<br>")
 
+def clean_verdict(text):
+    """' > **[한 줄 판결]** ' 같은 마크다운 껍데기를 때어내고 문장만 남긴다."""
+    t = (text or "").strip()
+    t = re.sub(r"^[>\s*]+", "", t)
+    t = re.sub(r"^\[?\s*한\s*줄\s*판결\s*\]?[:：]?\s*", "", t)
+    t = t.replace("**", "").replace("__", "").strip()
+    return t
+
+def display_verdict(verdict_text, label="ONE-LINE VERDICT · 한 줄 판결"):
+    """스크린샷 공유를 염두에 둔 한 줄 판결 카드를 그린다."""
+    verdict = clean_verdict(verdict_text)
+    if not verdict:
+        return
+    st.markdown(f"""
+    <div class="raw-dark-card" style="padding:26px 24px;">
+        <div class="raw-label" style="color:#d4af37; text-align:center;">{label}</div>
+        <div style="font-size:1.32rem; font-weight:700; line-height:1.75; margin-top:14px; color:#f3e5ab; text-align:center; letter-spacing:-0.2px;">
+            {safe_html_text(verdict)}
+        </div>
+        <div style="color:#8b8b9a; font-size:0.78rem; text-align:center; margin-top:14px; letter-spacing:1px;">THE RAW TAROT · 사주 × 베딕 × 수비학 × 타로 4중 교차 검증</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+def display_crosscheck(cross_text, title="4중 교차 검증 · 사주 × 베딕 × 수비학 × 타로"):
+    cross = clean_verdict(cross_text)
+    if not cross:
+        return
+    st.markdown(f"""
+    <div class="raw-card" style="border-left:4px solid #b7791f;">
+        <div class="raw-label">{title}</div>
+        <div style="color:#343a40; line-height:1.95; margin-top:10px;">{safe_html_text(cross)}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
 def display_free_result(result_text, drawn_keys):
+    verdict = extract_section(result_text, "@VERDICT@", "@INTRO@")
     intro = extract_section(result_text, "@INTRO@", "@CARD_1@")
     card1 = extract_section(result_text, "@CARD_1@", "@CARD_2@")
     card2 = extract_section(result_text, "@CARD_2@", "@CARD_3@")
-    card3 = extract_section(result_text, "@CARD_3@", "@CONCLUSION@")
+    card3_end = "@CROSS@" if "@CROSS@" in result_text else "@CONCLUSION@"
+    card3 = extract_section(result_text, "@CARD_3@", card3_end)
+    cross = extract_section(result_text, "@CROSS@", "@CONCLUSION@")
     conclusion = extract_section(result_text, "@CONCLUSION@", None)
+
+    display_verdict(verdict)
 
     if intro:
         st.markdown(f"""
@@ -1270,6 +1729,8 @@ def display_free_result(result_text, drawn_keys):
             <div class="raw-card" style="line-height:1.85;">{safe_html_text(text)}</div>
             """, unsafe_allow_html=True)
 
+    display_crosscheck(cross)
+
     if conclusion:
         st.markdown(f"""
         <div class="raw-dark-card">
@@ -1279,10 +1740,14 @@ def display_free_result(result_text, drawn_keys):
         """, unsafe_allow_html=True)
 
 def display_deep_result(result_text, drawn_keys):
+    verdict = extract_section(result_text, "@VERDICT@", "@INTRO@")
+
+    display_verdict(verdict)
+
     sections = [
         ("@INTRO@", "@MONEY@", "THE RAW · 핵심 진단"),
         ("@MONEY@", "@CROSSCHECK@", "MONEY · 돈의 구조"),
-        ("@CROSSCHECK@", "@CARDS@", "CROSSCHECK · 교차 검증"),
+        ("@CROSSCHECK@", "@CARDS@", "4중 교차 검증 · 사주 × 베딕 × 수비학 × 타로"),
         ("@CARDS@", "@ACTION@", "CARDS · 카드 분석"),
         ("@ACTION@", "@TIMING@", "ACTION · 현실 전략"),
         ("@TIMING@", "@CONCLUSION@", "TIMING · 흐름"),
@@ -1291,8 +1756,10 @@ def display_deep_result(result_text, drawn_keys):
     for tag, next_tag, title in sections:
         content = extract_section(result_text, tag, next_tag)
         if not content: continue
+        is_cross = tag == "@CROSSCHECK@"
+        cross_style = ' style="border-left:4px solid #b7791f;"' if is_cross else ''
         st.markdown(f"""
-        <div class="raw-card">
+        <div class="raw-card"{cross_style}>
             <div class="raw-label">{title}</div>
             <div style="color:#343a40; line-height:1.9; margin-top:10px;">{safe_html_text(content)}</div>
         </div>
@@ -1368,6 +1835,39 @@ if selected_product_id == "FREE":
         
         if not saju_dict: return ""
 
+        # 오행 분포 (결핍은 흐리게, 과다는 금색으로)
+        element_profile = get_element_profile(saju_dict)
+        element_cells = ""
+
+        if element_profile:
+            counts = element_profile["counts"]
+            for element in ELEMENT_ORDER:
+                count = counts[element]
+
+                if count == 0:
+                    color, sub = "#475569", "결핍"
+                elif count >= 3:
+                    color, sub = "#d4af37", "과다"
+                else:
+                    color, sub = "#e2e8f0", "&nbsp;"
+
+                element_cells += (
+                    f"<div style=\"flex:1;\">"
+                    f"<div style=\"color:#94a3b8; font-size:0.72rem;\">{element}</div>"
+                    f"<div style=\"color:{color}; font-size:1.15rem; font-weight:bold; line-height:1.4;\">{count}</div>"
+                    f"<div style=\"color:#64748b; font-size:0.6rem;\">{sub}</div>"
+                    f"</div>"
+                )
+
+            element_block = f"""
+            <div style="border-top: 1px solid rgba(255,255,255,0.05); margin-top: 18px; padding-top: 16px;">
+                <div style="color:#94a3b8; font-size:0.68rem; letter-spacing:1px; text-align:center; margin-bottom:10px;">FIVE ELEMENTS · 오행 분포 ({element_profile['total']}자)</div>
+                <div style="display: flex; justify-content: space-around; text-align:center;">{element_cells}</div>
+            </div>
+            """
+        else:
+            element_block = ""
+
         # 출생시간을 모르면 時 자리를 꾸며내지 않고 미상으로 표기한다
         if saju_dict.get("hour"):
             hour_cell_html = (
@@ -1393,6 +1893,7 @@ if selected_product_id == "FREE":
                 <div><div style="color:#94a3b8; font-size:0.7rem; letter-spacing: 1px; margin-bottom:8px;">ZODIAC SIGN</div><div style="color:#d4af37; font-size:1.1rem; font-weight:bold;">{zodiac_symbol} {zodiac_name}</div></div>
                 <div><div style="color:#94a3b8; font-size:0.7rem; letter-spacing: 1px; margin-bottom:8px;">LIFE PATH</div><div style="color:#d4af37; font-size:1.1rem; font-weight:bold;">NO. {life_path}</div></div>
             </div>
+            {element_block}
         </div>
         """
 
@@ -1426,16 +1927,22 @@ if selected_product_id == "FREE":
                 astrology_data = build_astrology_block(int(birth_year), int(birth_month), int(birth_day), birth_time, birth_city)
                 
                 steps = [
-                    ("🪐 사주 명식 구조 분석", f"[프로필] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n[점술 데이터] {astrology_data}\n[상담 주제] {user_question}\n[지시] 사주 명식의 관점에서 내담자의 핵심 기질과 돈줄의 흐름을 딱 2줄로 서늘하게 요약하라. 한문이나 전문 용어는 배제할 것.", "사주 명식의 구조를 해부하는 중..."),
+                    ("🪐 사주 명식 구조 분석", f"[프로필] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n[점술 데이터] {astrology_data}\n[상담 주제] {user_question}\n[지시] 사주 명식의 관점에서 내담자의 핵심 기질과 돈줄의 흐름을 딱 2줄로 서늘하게 요약하라. 오행의 과다·결핍과 올해 세운의 충·합을 반드시 근거로 대라. 한자나 전문 용어는 배제할 것.", "사주 명식의 구조를 해부하는 중..."),
                     ("🎴 운명의 타로 4장 개방", f"[프로필] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n[점술 데이터] {astrology_data}\n[상담 주제] {user_question}\n[지시] 타로 카드가 드러내는 현재의 숨겨진 함정과 그림자를 딱 2줄로 압축하여 타격하라.", "운명의 타로 카드 4장을 뒤집는 중..."),
-                    ("☽ 베딕 점성술 행성 궤도 대조", f"[프로필] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n[점술 데이터] {astrology_data}\n[상담 주제] {user_question}\n[지시] 베딕 점성술의 행성 궤도에서 드러나는 거대한 흐름과 피해야 할 위기를 딱 2줄로 서늘하게 진단하라.", "베딕 점성술의 행성 배치를 대조하는 중..."),
-                    ("⚡ 자미두수 및 최종 오라클 선언", f"[프로필] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n[점술 데이터] {astrology_data}\n[상담 주제] {user_question}\n[지시] 자미두수와 수비학 숫자가 가리키는 현실적 돌파구를 짚고, 마지막 문장은 반드시 방위(예: 북서쪽), 특정 띠, 성씨 등의 디테일을 포함한 단호한 선언으로 마무리하라. 절대 물음표로 끝내지 마라. 분량은 4~5줄 내외로 압축하라.", "자미두수 및 수비학 코드를 교차 검증하는 중...")
+                    ("☽ 베딕 점성술 상승궁·다샤 대조", f"[프로필] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n[점술 데이터] {astrology_data}\n[상담 주제] {user_question}\n[지시] 베딕 점성술의 상승궁, 달의 나크샤트라, 현행 다샤 중 최소 두 가지를 지목하여 지금의 흐름과 피해야 할 위기를 딱 2줄로 서늘하게 진단하라.", "베딕 점성술의 상승궁과 다샤를 대조하는 중..."),
+                    ("🔢 수비학 코드 해독", f"[프로필] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n[점술 데이터] {astrology_data}\n[상담 주제] {user_question}\n[지시] 운명수와 올해의 수를 지목해, 이 사람의 돈그릇과 지금 이 달의 과제를 딱 2줄로 압축하라.", "수비학 코드를 해독하는 중..."),
+                    ("⚡ 4중 교차 검증 · 한 줄 판결", f"[프로필] 이름: {user_name} / 생년월일시: {birth_year}년 {birth_month}월 {birth_day}일 {birth_time}\n[점술 데이터] {astrology_data}\n[상담 주제] {user_question}\n[지시] 위 네 체계(사주·타로·베딕·수비학)의 진단을 교차 검증하라. 출력은 반드시 다음 순서로: (1) 맨 첫 줄은 '> **[한 줄 판결]**'로 시작하는 45자 내외의 단호한 한 문장(물음표 금지, 추상어 금지). (2) 이어서 네 체계가 각각 무엇을 근거로 같은 말을 하는지 한 줄씩. (3) 마지막은 방위(예: 북서쪽), 특정 띠, 성씨 중 하나 이상의 디테일을 포함한 단호한 선언으로 마무리하라. 총 5~6줄. 한자 금지.", "네 체계를 교차 검증하는 중...")
                 ]
                 try:
                     saju_visual_block = build_visual_block()
                     terminal_placeholder = st.empty()
                     saved_results = []
                     for title, prompt_text, loading_msg in steps:
+                        if title.startswith("⚡") and saved_results:
+                            prev_text = "\n".join(
+                                f"[{res_title}] {res_text}" for res_title, res_text in saved_results
+                            )
+                            prompt_text = f"{prompt_text}\n\n[앞 단계 진단]\n{prev_text}"
                         text_display = ""
                         for res_title, res_text in saved_results:
                             text_display += f"<strong style='color:#d4af37; font-size:1.05em;'>{res_title}</strong><br><br>{res_text}<br><br><hr style='border: 0; border-top: 1px solid rgba(212,175,55,0.2); margin: 15px 0;'><br>"
@@ -1457,7 +1964,7 @@ if selected_product_id == "FREE":
                     st.rerun()
                 except Exception as e: st.error(f"채널 연결 오류: {e}")
             else:
-                st.markdown('<div class="luxury-terminal" style="text-align:center; padding: 30px;"><div style="color:#d4af37; font-size:1.1rem; margin-bottom:10px;">SECURE CHANNEL READY</div><div style="color:#94a3b8; font-size:0.9rem; line-height:1.7;">입력된 프로필과 질문을 바탕으로 오라클의 4단계 정밀 교차 검증 세션을 엽니다.<br>사주, 타로, 베딕, 자미두수의 데이터가 순차적으로 해부되어 출력됩니다.</div></div>', unsafe_allow_html=True)
+                st.markdown('<div class="luxury-terminal" style="text-align:center; padding: 30px;"><div style="color:#d4af37; font-size:1.1rem; margin-bottom:10px;">SECURE CHANNEL READY</div><div style="color:#94a3b8; font-size:0.9rem; line-height:1.7;">입력된 프로필과 질문을 바탕으로 오라클의 5단계 정밀 교차 검증 세션을 엽니다.<br>사주 · 타로 · 베딕 점성술 · 수비학을 차례로 해부한 뒤, 네 체계가 같은 결론을 가리키는 지점을 4중 교차 검증하고 한 줄 판결로 끝냅니다.</div></div>', unsafe_allow_html=True)
         else:
             saju_visual_block = build_visual_block()
             for message in st.session_state["chat_messages"]:
@@ -1514,11 +2021,15 @@ if selected_product_id == "FREE":
 @SCORE@
 {daily_score}
 
+@VERDICT@
+> **[한 줄 판결]** 
+오늘 하루에 대한 단 한 문장. 40자 내외, 오늘 당장 쓸 수 있는 행동이나 피할 것을 담아라. 캡처해서 올릴 수 있게 날카롭게. 물음표 금지.
+
 @SAJU@
-오늘의 금전 점수가 {daily_score}점인 이유를 설명하라. 점수가 50점 이상이면 재물이 들어오는 길운으로, 미만이면 손실을 주의해야 하는 흉운으로 해석할 것. 내담자의 사주(년/월/일/시주) 중 특정 기운이 오늘 일진과 어떻게 부딪히거나 합을 이루는지 직관적인 우리말로 구체적으로 묘사하라. (2~3문장)
+오늘의 금전 점수가 {daily_score}점인 이유를 설명하라. 점수가 50점 이상이면 재물이 들어오는 길운으로, 미만이면 손실을 주의해야 하는 흉운으로 해석할 것. 내담자의 사주(년/월/일/시주) 중 특정 기운이 오늘 일진과 어떻게 부딪히거나 합을 이루는지 직관적인 우리말로 구체적으로 묘사하라. 올해 세운과 오늘 일진이 모두 같은 지지와 부딪히면 반드시 그것을 첫 문장에 짚어라. (2~3문장)
 
 @ASTRO@
-제공된 수비학 숫자나 베딕 점성술의 특정 행성 배치를 지목하여 점수({daily_score}점)에 대한 두 번째 근거를 서늘하게 짚어라. (2문장)
+제공된 수비학 숫자나 베딕 점성술(상승궁·달의 나크샤트라·현행 다샤) 중 최소 두 가지를 지목하여 점수({daily_score}점)에 대한 두 번째 근거를 서늘하게 짚어라. 세운·다샤·수비학이 같은 방향을 가리키면 "이건 우연이 아닙니다"라고 교차 확인하라. 이 모드에는 타로 카드가 없으니 카드를 지어내지 마라. (2~3문장)
 
 @SUMMARY@
 오늘 당장 돈을 지키거나 불리기 위해 '절대 하지 말아야 할 행동' 1가지와 운을 올리기 위한 색상/방향을 친절하지만 단호하게 선언하라. (3문장 내외)
@@ -1528,13 +2039,15 @@ if selected_product_id == "FREE":
                 response = client.models.generate_content(model="gemini-3.8-flash", contents=today_prompt)
                 bar.empty(); ph.empty()
                 result_text = response.text.strip()
-                score = extract_section(result_text, "@SCORE@", "@SAJU@").strip()
+                score = extract_section(result_text, "@SCORE@", "@VERDICT@").strip()
+                verdict_text = extract_section(result_text, "@VERDICT@", "@SAJU@").strip()
                 saju_text = extract_section(result_text, "@SAJU@", "@ASTRO@").strip()
                 astro_text = extract_section(result_text, "@ASTRO@", "@SUMMARY@").strip()
                 summary_text = extract_section(result_text, "@SUMMARY@", None).strip()
                 st.success(f"{user_name} 님의 {current_date} 금전 운세가 완성되었습니다.")
                 saju_html = build_visual_block()
                 if saju_html: st.markdown(saju_html, unsafe_allow_html=True)
+                display_verdict(verdict_text, "TODAY'S ONE-LINE VERDICT · 오늘의 한 줄 판결")
                 st.markdown(f"""
                 <div style="background-color: #0d0e12; border: 1px solid rgba(212, 175, 55, 0.3); border-radius: 12px; padding: 25px; margin-bottom: 20px;">
                     <div style="text-align: center; margin-bottom: 25px;">
@@ -1706,10 +2219,9 @@ else:
                 for msg, progress_val in loading_steps:
                     ph.info(msg); bar.progress(progress_val); time.sleep(0.4)
                     
-                astrology_data = build_astrology_block(int(birth_year), int(birth_month), int(birth_day), birth_time, birth_city)
-                
+                astrology_data = build_astrology_block(int(birth_year), int(birth_month), int(birth_day), birth_time, birth_city, target_date_str)
+
                 # 💡 [핵심 해결] 파이썬이 직접 0~99 사이의 역동적인 점수를 생성합니다.
-                import random
                 target_score = random.randint(0, 99)
 
                 # 💡 [핵심 해결] 지정일의 일진을 만세력으로 직접 계산해 프롬프트에 고정합니다.
@@ -1729,11 +2241,15 @@ else:
 @SCORE@
 {target_score}
 
+@VERDICT@
+> **[한 줄 판결]** 
+지정일 하루에 대한 단 한 문장. 40자 내외, 그날 할 일이나 피할 것을 담아라. 캡처해서 올릴 수 있게 날카롭게. 물음표 금지.
+
 @SAJU@
-지정일의 금전 점수가 {target_score}점인 이유를 설명하라. 점수가 50점 이상이면 재물이 들어오는 길운으로, 미만이면 손실을 주의해야 하는 흉운으로 해석할 것. 내담자의 사주 기운이 지정일의 기운과 어떻게 부딪히거나 묶이는지 직관적인 우리말로 묘사하라. (2~3문장)
+지정일의 금전 점수가 {target_score}점인 이유를 설명하라. 점수가 50점 이상이면 재물이 들어오는 길운으로, 미만이면 손실을 주의해야 하는 흉운으로 해석할 것. 내담자의 사주 기운이 지정일의 기운과 어떻게 부딪히거나 묶이는지 직관적인 우리말로 묘사하라. 지정일이 속한 해의 세운과 그날 일진이 모두 같은 지지와 부딪히면 반드시 그것을 첫 문장에 짚어라. (2~3문장)
 
 @ASTRO@
-제공된 수비학 숫자나 베딕 점성술의 행성 배치를 지목하여 점수({target_score}점)에 대한 두 번째 근거를 서늘하게 짚어라. (2문장)
+제공된 수비학 숫자나 베딕 점성술(상승궁·달의 나크샤트라·현행 다샤) 중 최소 두 가지를 지목하여 점수({target_score}점)에 대한 두 번째 근거를 서늘하게 짚어라. 세운·다샤·수비학이 같은 방향을 가리키면 "이건 우연이 아닙니다"라고 교차 확인하라. 이 모드에는 타로 카드가 없으니 카드를 지어내지 마라. (2~3문장)
 
 @SUMMARY@
 이날 돈을 지키거나 불리기 위해 '절대 하지 말아야 할 행동' 1가지와 운을 올리기 위한 색상/방향을 친절하지만 단호하게 선언하라. (3문장 내외)
@@ -1745,13 +2261,25 @@ else:
                     bar.empty(); ph.empty()
                     result_text = response.text.strip()
                     
-                    score = extract_section(result_text, "@SCORE@", "@SAJU@").strip()
+                    score = extract_section(result_text, "@SCORE@", "@VERDICT@").strip()
+                    verdict_text = clean_verdict(extract_section(result_text, "@VERDICT@", "@SAJU@"))
                     saju_text = extract_section(result_text, "@SAJU@", "@ASTRO@").strip()
                     astro_text = extract_section(result_text, "@ASTRO@", "@SUMMARY@").strip()
                     summary_text = extract_section(result_text, "@SUMMARY@", None).strip()
 
+                    verdict_block = ""
+                    if verdict_text:
+                        safe_verdict = html.escape(verdict_text)
+                        verdict_block = f"""
+                        <div style="border-left:3px solid #d4af37; background: rgba(212,175,55,0.06); padding: 14px 16px; border-radius: 6px; margin-bottom: 22px;">
+                            <div style="color: #d4af37; font-size: 0.72rem; letter-spacing: 2px; font-weight: 700; margin-bottom: 8px;">ONE-LINE VERDICT · 한 줄 판결</div>
+                            <div style="color: #f3e5ab; font-size: 1.12rem; font-weight: 700; line-height: 1.7;">{safe_verdict}</div>
+                        </div>
+                        """
+
                     result_html = f"""
                     <div style="background-color: #0d0e12; border: 1px solid rgba(212, 175, 55, 0.3); border-radius: 12px; padding: 25px; margin-bottom: 20px;">
+                        {verdict_block}
                         <div style="text-align: center; margin-bottom: 25px;">
                             <div style="color: #64748b; font-size: 0.85rem; letter-spacing: 2px;">{target_date_str} MONEY POWER</div>
                             <div style="color: #d4af37; font-size: 3.5rem; font-weight: 800; font-family: Georgia, serif;">{score}<span style="font-size: 1.5rem; color: #64748b;"> 점</span></div>
@@ -1800,7 +2328,7 @@ else:
                     THE RAW DEEP ANALYSIS
                 </div>
                 <div style="color:#aaa; font-size:0.95rem; line-height:1.7;">
-                    결제가 완료되면 사주, 수비학, 베딕, 5장의 타로를 교차 검증한<br>
+                    결제가 완료되면 사주 × 베딕 × 수비학 × 타로를 4중 교차 검증한<br>
                     가장 심층적인 분석 리포트가 즉시 생성됩니다.
                 </div>
                 <div style="font-size:2.5rem; font-weight:800; color:#f3e5ab; margin-top:25px;">
