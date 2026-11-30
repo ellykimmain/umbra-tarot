@@ -7,7 +7,7 @@ import time
 import requests
 import os
 from google import genai
-from streamlit_oauth import OAuth2Component
+from streamlit_oauth import OAuth2Component, StreamlitOauthError
 from datetime import datetime
 
 # ── 사주 / 자미두수 라이브러리 ──────────────────────────────────────────────
@@ -30,7 +30,6 @@ ZHI_EN = ['Zi(Rat)','Chou(Ox)','Yin(Tiger)','Mao(Rabbit)',
 
 # ── 출생 시간 → 지지 인덱스 매핑 ───────────────────────────────────────────
 TIME_TO_ZHI = {
-    "Unknown":  0,
     "00:00": 0, "00:30": 0,  # 자시
     "01:00": 1, "01:30": 1,  # 축시
     "02:00": 1, "02:30": 1,
@@ -58,8 +57,12 @@ TIME_TO_ZHI = {
 }
 
 # ── 사주 계산 함수 ──────────────────────────────────────────────────────────
-def get_saju_data(year, month, day, hour_index=0):
-    """BaZi(사주) 4주 반환. hour_index: 지지 인덱스(0=子,1=丑,…)"""
+def get_saju_data(year, month, day, hour_index=None):
+    """BaZi(사주) 3주/4주 반환. hour_index: 지지 인덱스(0=子,1=丑,…).
+
+    hour_index가 None이면 출생시간을 모르는 것으로 보고 시주를 만들지 않는다.
+    (시간을 모르는데 자시(子時)로 임의 배정하면 시주와 해석이 모두 틀어진다.)
+    """
     if not SAJU_AVAILABLE:
         return None
     try:
@@ -69,21 +72,27 @@ def get_saju_data(year, month, day, hour_index=0):
         dg = d.getDayGZ()
 
         start_map = {0:0,5:0,1:2,6:2,2:4,7:4,3:6,8:6,4:8,9:8}
-        htg = (start_map[dg.tg] + hour_index) % 10
 
-        return {
+        saju = {
             "year":  f"{GAN_EN[yg.tg]} / {ZHI_EN[yg.dz]}",
             "month": f"{GAN_EN[mg.tg]} / {ZHI_EN[mg.dz]}",
             "day":   f"{GAN_EN[dg.tg]} / {ZHI_EN[dg.dz]}",
-            "hour":  f"{GAN_EN[htg]} / {ZHI_EN[hour_index]}",
+            "hour":  None,
             "day_master": GAN_EN[dg.tg],
             "raw": {
                 "year":  f"{GAN_H[yg.tg]}{ZHI_H[yg.dz]}",
                 "month": f"{GAN_H[mg.tg]}{ZHI_H[mg.dz]}",
                 "day":   f"{GAN_H[dg.tg]}{ZHI_H[dg.dz]}",
-                "hour":  f"{GAN_H[htg]}{ZHI_H[hour_index]}",
+                "hour":  None,
             }
         }
+
+        if hour_index is not None and 0 <= hour_index <= 11:
+            htg = (start_map[dg.tg] + hour_index) % 10
+            saju["hour"] = f"{GAN_EN[htg]} / {ZHI_EN[hour_index]}"
+            saju["raw"]["hour"] = f"{GAN_H[htg]}{ZHI_H[hour_index]}"
+
+        return saju
     except Exception:
         return None
 
@@ -160,8 +169,13 @@ def get_vedic_data(year, month, day, hour_str, city_name):
         return f"\n[Vedic Error: Coordinates for '{city_name}' not found.]"
     
     hr, mn = 12, 0
-    if ":" in hour_str:
-        hr, mn = map(int, hour_str.split(":"))
+    time_known = bool(hour_str) and hour_str != "Unknown"
+
+    if time_known and ":" in hour_str:
+        try:
+            hr, mn = map(int, hour_str.split(":"))
+        except Exception:
+            hr, mn = 12, 0
         
     coords = CITY_COORDS.get(city_name)
     birth_dt = datetime(year, month, day, hr, mn, 0)
@@ -175,6 +189,12 @@ def get_vedic_data(year, month, day, hour_str, city_name):
         )
         
         lines = ["\n=== Vedic Astrology (Jyotisha) ==="]
+
+        if not time_known:
+            lines[0] = (
+                "\n=== Vedic Astrology (Jyotisha) — approximate, "
+                "birth time unknown, calculated at 12:00 noon ==="
+            )
         if hasattr(chart, 'd1_chart') and hasattr(chart.d1_chart, 'planets'):
             for p in chart.d1_chart.planets:
                 p_name = p.get('celestial_body', '') if isinstance(p, dict) else getattr(p, 'celestial_body', '')
@@ -204,20 +224,33 @@ def get_numerology(year, month, day):
 def build_astrology_block(year, month, day, hour_str, birth_place, gender):
     lines = []
 
-    # BaZi
-    zhi_idx = TIME_TO_ZHI.get(hour_str, 0)
+    # BaZi — 출생시간을 모르면 시주는 계산하지 않는다(삼주 분석)
+    zhi_idx = None if hour_str == "Unknown" else TIME_TO_ZHI.get(hour_str)
     saju = get_saju_data(year, month, day, zhi_idx)
     if saju:
-        lines.append("=== BaZi (Four Pillars) ===")
+        if saju["hour"]:
+            lines.append("=== BaZi (Four Pillars) ===")
+            hour_line = f"Hour Pillar : {saju['hour']}"
+        else:
+            lines.append("=== BaZi (Three Pillars · birth time unknown) ===")
+            hour_line = "Hour Pillar : Unknown (3-pillar analysis)"
+
         lines.append(f"Year Pillar : {saju['year']}")
         lines.append(f"Month Pillar: {saju['month']}")
         lines.append(f"Day Pillar  : {saju['day']}")
-        lines.append(f"Hour Pillar : {saju['hour']}")
+        lines.append(hour_line)
         lines.append(f"Day Master  : {saju['day_master']}")
 
-    # 자미두수
+        if not saju["hour"]:
+            lines.append(
+                "NOTE: The birth time is unknown, so never mention the Hour Pillar "
+                "or any hour-of-birth energy. Read the year, month and day pillars only, "
+                "and never guess or invent a birth time."
+            )
+
+    # 자미두수 (시주를 모르면 명반을 세울 수 없으므로 생략)
     gender_str = 'Male' if gender == 'M' else 'Female'
-    ziwei = get_ziwei_data(year, month, day, zhi_idx, gender_str)
+    ziwei = get_ziwei_data(year, month, day, zhi_idx, gender_str) if zhi_idx is not None else None
     if ziwei:
         lines.append("\n=== Purple Star Astrology (Zi Wei Dou Shu) ===")
         lines.append(f"Soul Star (Ming Gong) : {ziwei['soul_star']}")
@@ -291,9 +324,82 @@ st.markdown("""
 st.markdown("<h1 class='main-title'>THE RAW TAROT</h1>", unsafe_allow_html=True)
 st.markdown("<p class='sub-title'>Pierce the veil of your shadow self. Unearth the truths hidden in the astral dark.</p>", unsafe_allow_html=True)
 
-# ── Google 로그인 ───────────────────────────────────────────────────────────
-if "google_token" not in st.session_state:
-    st.markdown("### ✨ Claim Your 3-Day Free Trial")
+# ── Google 로그인 / 게스트 체험 (첫 방문자도 로그인 없이 1회 무료) ──────────
+def start_guest_trial():
+    st.session_state["guest_trial_mode"] = True
+    st.session_state.pop("login_focus", None)
+
+
+def goto_login():
+    st.session_state.pop("guest_trial_mode", None)
+    st.session_state["login_focus"] = True
+
+
+def google_login_button():
+    """Google OAuth 버튼 — 화면당 1번만 렌더링한다(StreamlitOauthError 방지)."""
+    try:
+        result = oauth2.authorize_button(
+            name="Continue with Google",
+            icon="https://www.google.com/favicon.ico",
+            redirect_uri=REDIRECT_URI,
+            scope="openid email profile",
+            key="google_login",
+            use_container_width=True,
+        )
+    except StreamlitOauthError:
+        st.error("Your sign-in session expired or collided. Clearing the screen and restarting.")
+        st.query_params.clear()
+        time.sleep(1.5)
+        st.rerun()
+        return None
+
+    if result:
+        st.session_state["google_token"] = result.get("token")
+        st.session_state.pop("user_email", None)  # 로그인 후 이메일을 다시 조회한다
+        st.session_state["login_focus"] = False
+        st.session_state.pop("guest_trial_mode", None)
+        st.rerun()
+
+    return result
+
+
+def render_guest_login_cta(key_suffix="main", title="Save this reading and go deeper"):
+    st.markdown(f"""
+    <div style="background-color:#e9ecef;padding:20px;border-radius:8px;
+                border:1px solid #ced4da;color:#212529;text-align:center;margin-top:20px;">
+        <div style="font-size:0.8rem;letter-spacing:2px;color:#6c757d;font-weight:700;">SAVE YOUR READING</div>
+        <div style="font-size:1.3rem;font-weight:700;margin-top:10px;">{title}</div>
+        <p style="color:#495057;line-height:1.7;margin-top:12px;">
+            Sign in with Google to keep this prophecy in your account and receive it by email.<br>
+            The guest trial is limited to one reading per session.
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if st.button("🔐 Continue with Google", key=f"guest_login_cta_{key_suffix}", use_container_width=True):
+        goto_login()
+        st.rerun()
+
+
+guest_mode = bool(st.session_state.get("guest_trial_mode", False))
+signed_in  = "google_token" in st.session_state
+
+# ── 로그인 안내 화면 (게스트 체험 중 로그인을 누른 경우) ────────────────────
+if not signed_in and not guest_mode and st.session_state.get("login_focus"):
+    st.markdown("### 🔐 Sign in with Google")
+    st.markdown("Signing in keeps your prophecy in your account, sends it to your email, and unlocks deeper readings. "
+                "You can also continue as a guest for one reading this session.")
+    google_login_button()
+
+    if st.button("Continue without signing in", key="continue_guest_trial", use_container_width=True):
+        start_guest_trial()
+        st.rerun()
+
+    st.stop()
+
+# ── 첫 방문자 화면 (로그인 없이 무료 체험 1회) ──────────────────────────────
+if not signed_in and not guest_mode:
+    st.markdown("### ✨ Claim Your Free Trial")
 
     # 💡 [경고 문구 추가]
     st.error("""
@@ -303,8 +409,8 @@ if "google_token" not in st.session_state:
     If you are emotionally fragile or seeking sweet lies, **DO NOT PROCEED**.
     """)
     
-    st.markdown("Unlock the gates. Sign in now to receive your **complimentary 'Who Am I' shadow reading** and **1 deep custom query**.")
-    st.info("Google Login is required to begin your free trial and enter the astral realm.")
+    st.markdown("Unlock the gates. Enter now for **one complimentary 'Who Am I' shadow reading this session** — no sign-in needed. Sign in with Google to save the prophecy, receive it by email, and continue beyond the trial.")
+    st.info("Free trial: 1 reading per session as a guest. No Google login required to start.")
 
     st.markdown("<br><h4 style='text-align:center;color:#1a1a2e;'>Glimpse the Shadows (Sample Reading)</h4>", unsafe_allow_html=True)
     cols = st.columns(3)
@@ -323,29 +429,32 @@ if "google_token" not in st.session_state:
     The collapse is not a punishment, but a necessary clearing of your illusions…"
     </div>""", unsafe_allow_html=True)
 
-    result = oauth2.authorize_button(
-        name="Continue with Google",
-        icon="https://www.google.com/favicon.ico",
-        redirect_uri=REDIRECT_URI,
-        scope="openid email profile",
-        key="google_login",
-        use_container_width=True
-    )
-    if result:
-        st.session_state["google_token"] = result.get("token")
+    if st.button("🔮 Start Free Trial without Signing In", key="start_guest_trial", use_container_width=True):
+        start_guest_trial()
         st.rerun()
+
+    st.markdown("<p style='text-align:center;color:#6c757d;font-size:0.9rem;margin:8px 0;'>or</p>", unsafe_allow_html=True)
+
+    google_login_button()
+
+    st.markdown("<p style='text-align:center;color:#6c757d;font-size:0.85rem;'>One free reading per session · Results are not saved without sign-in</p>", unsafe_allow_html=True)
+
     st.stop()
 
-# ── 유저 이메일 추출 ────────────────────────────────────────────────────────
+# ── 유저 이메일 추출 (게스트는 이메일 없이 진행) ───────────────────────────
 if "user_email" not in st.session_state:
-    try:
-        headers   = {"Authorization": f"Bearer {st.session_state['google_token']['access_token']}"}
-        user_info = requests.get("https://www.googleapis.com/oauth2/v1/userinfo", headers=headers).json()
-        st.session_state["user_email"] = user_info.get("email", "")
-    except Exception:
-        st.session_state["user_email"] = ""
+    st.session_state["user_email"] = ""
+    google_token = st.session_state.get("google_token")
+    if google_token:
+        try:
+            headers   = {"Authorization": f"Bearer {google_token['access_token']}"}
+            user_info = requests.get("https://www.googleapis.com/oauth2/v1/userinfo", headers=headers, timeout=10).json()
+            st.session_state["user_email"] = user_info.get("email", "")
+        except Exception:
+            st.session_state["user_email"] = ""
 
-user_email = st.session_state["user_email"]
+user_email = st.session_state.get("user_email", "") or ""
+is_guest   = not user_email
 
 # ── 사이드바 ────────────────────────────────────────────────────────────────
 st.sidebar.markdown("### 🪐 Membership Tiers")
@@ -363,6 +472,16 @@ st.sidebar.markdown("### 🎧 Frequency Alignment")
 st.sidebar.caption("Realign your shattered frequencies after the reading.")
 st.sidebar.link_button("Tune in at SynchroVault", "https://www.youtube.com/@SynchroVault")
 
+if is_guest:
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 🔐 Save Your Readings")
+    st.sidebar.caption("Guest mode: one free reading per session, and results are not saved.")
+    if st.session_state.get("guest_used_free"):
+        st.sidebar.warning("You have already used this session's free trial.")
+    if st.sidebar.button("Sign in with Google", key="sidebar_go_login", use_container_width=True):
+        goto_login()
+        st.rerun()
+
 # ── 환영 메시지 ─────────────────────────────────────────────────────────────
 if user_email:
     st.markdown(f"""
@@ -370,6 +489,15 @@ if user_email:
                     border:1px solid #ced4da;color:#212529;margin-bottom:20px;">
         🌌 <b>Welcome, voyager.</b> Prophecy will be sent to:
         <span style="color:#d97706;font-weight:bold;">{user_email}</span>
+        </div>""", unsafe_allow_html=True)
+else:
+    st.markdown("""
+        <div style="background-color:#fff4e6;padding:15px;border-radius:8px;
+                    border:1px solid #f0c36d;border-left:4px solid #b7791f;
+                    color:#212529;margin-bottom:20px;">
+        🌙 <b>Guest trial mode.</b> One free reading per session.<br>
+        <span style="color:#6c757d;font-size:0.9rem;">Results are not saved.
+        Sign in with Google to keep this prophecy and receive it by email.</span>
         </div>""", unsafe_allow_html=True)
 
 # ── 국가-도시 매핑 ──────────────────────────────────────────────────────────
@@ -446,11 +574,17 @@ MAJOR_ARCANA = list(CARD_FILES.keys())
 # ── 오라클 버튼 ─────────────────────────────────────────────────────────────
 if st.button("Consult the Oracle & Draw Cards"):
 
-    # 하루 1회 제한 (세션 기반 — 업그레이드 시 DB 연동 권장)
+    # 이용 제한 — 게스트: 세션당 1회 / 로그인: 하루 1회 (세션 기반, 업그레이드 시 DB 연동)
     today_key = f"{user_email}_{datetime.now().strftime('%Y-%m-%d')}"
     if "prophesied" not in st.session_state:
         st.session_state["prophesied"] = {}
-    if st.session_state["prophesied"].get(today_key, 0) >= 1:
+
+    if is_guest:
+        if st.session_state.get("guest_used_free"):
+            st.error("🌙 Your free guest reading is one per session. Sign in with Google to continue today's readings.")
+            render_guest_login_cta("limit", title="Continue with a Google account")
+            st.stop()
+    elif user_email != ADMIN_EMAIL and st.session_state["prophesied"].get(today_key, 0) >= 1:
         st.error("🌙 The Oracle has already spoken to you today. Return when the stars realign tomorrow.")
         st.stop()
 
@@ -531,6 +665,8 @@ Structure your response EXACTLY using the delimiters below. No text outside thes
             contents=prompt
         )
         st.session_state["prophesied"][today_key] = 1
+        if is_guest:
+            st.session_state["guest_used_free"] = True
         ph.empty()
         st.success("Prophecy manifested.")
 
@@ -594,72 +730,76 @@ Structure your response EXACTLY using the delimiters below. No text outside thes
                             st.image(p, use_container_width=True)
                             break
 
-        # ── 이메일 발송 ──────────────────────────────────────────────────────
-        try:
-            # 마크다운 → HTML 변환
-            clean = res_text
-            for tag in ["@INTRO@","@CARD_1@","@CARD_2@","@CARD_3@","@CONCLUSION@"]:
-                clean = clean.replace(tag, "")
-            clean = re.sub(r'\*\*(.*?)\*\*', r'<strong>\1</strong>', clean)
-            clean = re.sub(r'\*(.*?)\*',     r'<em>\1</em>',         clean)
-            html_body_content = clean.replace('\n', '<br>')
+        # ── 이메일 발송 (로그인 사용자만 · 게스트는 결과 하단에 로그인 안내) ──
+        if not user_email:
+            render_guest_login_cta("done")
 
-            html_body = f"""
-<html>
-<body style="background-color:#050505;color:#d4d4d4;font-family:'Helvetica Neue',Arial,sans-serif;
-             padding:20px;line-height:1.6;margin:0;">
-  <div style="max-width:600px;margin:0 auto;border:1px solid #222;padding:40px;background:#0a0a0a;">
-    <h2 style="text-align:center;color:#fff;letter-spacing:4px;
-               border-bottom:1px solid #333;padding-bottom:20px;font-weight:normal;">
-      THE RAW TAROT
-    </h2>
-    <p style="font-size:14px;color:#888;text-transform:uppercase;letter-spacing:1px;">
-      Prophecy for <strong>{user_name}</strong>
-    </p>
-    <div style="font-size:15px;margin-top:30px;color:#ccc;">
-      {html_body_content}
-    </div>
-    <hr style="border:0;border-top:1px solid #222;margin:40px 0;">
-    <div style="text-align:center;">
-      <h3 style="color:#fff;letter-spacing:2px;font-weight:normal;">🎧 FREQUENCY ALIGNMENT</h3>
-      <p style="font-size:13px;color:#888;margin-bottom:30px;">
-        Have you faced the brutal truth?<br>
-        It is time to realign your shattered frequencies and attract physical wealth.
-      </p>
-      <div style="margin-bottom:15px;">
-        <a href="https://buly.kr/3u5ctxV"
-           style="display:inline-block;padding:12px 24px;border:1px solid #555;
-                  background:transparent;color:#fff;text-decoration:none;
-                  font-size:12px;font-weight:bold;letter-spacing:2px;
-                  text-transform:uppercase;width:220px;text-align:center;">
-          Return to Prophecy
-        </a>
+        if user_email:
+            try:
+                # 마크다운 → HTML 변환
+                clean = res_text
+                for tag in ["@INTRO@","@CARD_1@","@CARD_2@","@CARD_3@","@CONCLUSION@"]:
+                    clean = clean.replace(tag, "")
+                clean = re.sub(r'\*\*(.*?)\*\*', r'<strong>\1</strong>', clean)
+                clean = re.sub(r'\*(.*?)\*',     r'<em>\1</em>',         clean)
+                html_body_content = clean.replace('\n', '<br>')
+
+                html_body = f"""
+    <html>
+    <body style="background-color:#050505;color:#d4d4d4;font-family:'Helvetica Neue',Arial,sans-serif;
+                 padding:20px;line-height:1.6;margin:0;">
+      <div style="max-width:600px;margin:0 auto;border:1px solid #222;padding:40px;background:#0a0a0a;">
+        <h2 style="text-align:center;color:#fff;letter-spacing:4px;
+                   border-bottom:1px solid #333;padding-bottom:20px;font-weight:normal;">
+          THE RAW TAROT
+        </h2>
+        <p style="font-size:14px;color:#888;text-transform:uppercase;letter-spacing:1px;">
+          Prophecy for <strong>{user_name}</strong>
+        </p>
+        <div style="font-size:15px;margin-top:30px;color:#ccc;">
+          {html_body_content}
+        </div>
+        <hr style="border:0;border-top:1px solid #222;margin:40px 0;">
+        <div style="text-align:center;">
+          <h3 style="color:#fff;letter-spacing:2px;font-weight:normal;">🎧 FREQUENCY ALIGNMENT</h3>
+          <p style="font-size:13px;color:#888;margin-bottom:30px;">
+            Have you faced the brutal truth?<br>
+            It is time to realign your shattered frequencies and attract physical wealth.
+          </p>
+          <div style="margin-bottom:15px;">
+            <a href="https://buly.kr/3u5ctxV"
+               style="display:inline-block;padding:12px 24px;border:1px solid #555;
+                      background:transparent;color:#fff;text-decoration:none;
+                      font-size:12px;font-weight:bold;letter-spacing:2px;
+                      text-transform:uppercase;width:220px;text-align:center;">
+              Return to Prophecy
+            </a>
+          </div>
+          <div>
+            <a href="https://www.youtube.com/@SynchroVault"
+               style="display:inline-block;padding:12px 24px;background:#fff;color:#000;
+                      text-decoration:none;font-size:12px;font-weight:bold;
+                      letter-spacing:2px;text-transform:uppercase;
+                      width:220px;text-align:center;">
+              Synchronize Vibration
+            </a>
+          </div>
+        </div>
       </div>
-      <div>
-        <a href="https://www.youtube.com/@SynchroVault"
-           style="display:inline-block;padding:12px 24px;background:#fff;color:#000;
-                  text-decoration:none;font-size:12px;font-weight:bold;
-                  letter-spacing:2px;text-transform:uppercase;
-                  width:220px;text-align:center;">
-          Synchronize Vibration
-        </a>
-      </div>
-    </div>
-  </div>
-</body>
-</html>"""
+    </body>
+    </html>"""
 
-            msg = MIMEText(html_body, "html")
-            msg["Subject"] = "👁️ Your Shadow Prophecy"
-            msg["From"]    = st.secrets["EMAIL_SENDER"]
-            msg["To"]      = user_email
+                msg = MIMEText(html_body, "html")
+                msg["Subject"] = "👁️ Your Shadow Prophecy"
+                msg["From"]    = st.secrets["EMAIL_SENDER"]
+                msg["To"]      = user_email
 
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-                server.login(st.secrets["EMAIL_SENDER"], st.secrets["EMAIL_PASSWORD"])
-                server.send_message(msg)
+                with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+                    server.login(st.secrets["EMAIL_SENDER"], st.secrets["EMAIL_PASSWORD"])
+                    server.send_message(msg)
 
-        except Exception as e:
-            st.error(f"Email dispatch failed: {e}")
+            except Exception as e:
+                st.error(f"Email dispatch failed: {e}")
 
     except Exception as e:
         ph.empty()
