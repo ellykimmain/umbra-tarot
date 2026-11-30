@@ -1444,7 +1444,7 @@ if selected_product_id == "FREE":
                             f'{saju_visual_block}<div style="line-height: 1.8; color: #f1f5f9; font-size:0.95rem;">{text_display}</div></div>')
                         terminal_placeholder.markdown(terminal_html, unsafe_allow_html=True)
                         time.sleep(0.6)
-                        response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt_text)
+                        response = client.models.generate_content(model="gemini-3.8-flash", contents=prompt_text)
                         step_result = response.text.strip().replace("</div>", "").replace("<div>", "").replace("**", "").replace("###", "").replace(chr(10), "<br>")
                         saved_results.append((title, step_result))
                         time.sleep(0.4)
@@ -1525,7 +1525,7 @@ if selected_product_id == "FREE":
 """
             ph.info("🌌 오늘의 금전 기운을 추출하고 있습니다...")
             try:
-                response = client.models.generate_content(model="gemini-2.5-flash", contents=today_prompt)
+                response = client.models.generate_content(model="gemini-3.8-flash", contents=today_prompt)
                 bar.empty(); ph.empty()
                 result_text = response.text.strip()
                 score = extract_section(result_text, "@SCORE@", "@SAJU@").strip()
@@ -1611,7 +1611,7 @@ if selected_product_id == "FREE":
             bar.progress(1.0)
             ph.info("🌌 오라클 엔진 가동 중... 교차 검증을 마치고 리포트를 조립하고 있습니다. (약 5~10초 소요)")
             try:
-                response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+                response = client.models.generate_content(model="gemini-3.8-flash", contents=prompt)
                 bar.empty(); ph.empty()
                 result_text = response.text.strip()
                 st.success("오늘의 SHADOW READING이 완성되었습니다.")
@@ -1741,7 +1741,7 @@ else:
                 ph.info(f"🌌 {target_date_str}의 금전 기운을 추출하고 있습니다...")
                 
                 try:
-                    response = client.models.generate_content(model="gemini-2.5-flash", contents=target_prompt)
+                    response = client.models.generate_content(model="gemini-3.8-flash", contents=target_prompt)
                     bar.empty(); ph.empty()
                     result_text = response.text.strip()
                     
@@ -1829,7 +1829,7 @@ else:
                 ph.info("🌌 THE RAW 오라클 엔진 가동 중... 가장 깊은 진실을 추출하고 있습니다. (약 10~15초 소요)")
 
                 try:
-                    response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+                    response = client.models.generate_content(model="gemini-3.8-flash", contents=prompt)
                     bar.empty(); ph.empty()
                     result_text = response.text.strip()
                     
