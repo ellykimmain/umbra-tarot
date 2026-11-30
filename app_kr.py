@@ -1853,12 +1853,14 @@ def safe_html_text(text):
     return html.escape(text or "").replace("\n", "<br>")
 
 def clean_verdict(text):
-    """' > **[한 줄 판결]** ' 같은 마크다운 껍데기를 때어내고 문장만 남긴다."""
+    """' > **[한 줄 판결]** ' 같은 마크다운 껍데기와 카드 라벨과 중복되는 머리말을 뺀다."""
     t = (text or "").strip()
     t = re.sub(r"^[>\s*]+", "", t)
     t = re.sub(r"^\[?\s*한\s*줄\s*판결\s*\]?[:：]?\s*", "", t)
     t = t.replace("**", "").replace("__", "").strip()
-    return t
+    t = re.sub(r"^\s*\[[^\]]{2,60}\]\s*", "", t)  # 카드 제목과 중복되는 대괄호 머리말
+    t = re.sub(r"([.!?])(?=[가-힣])", r"\1 ", t)  # 붙어버린 문장 사이 띄어쓰기
+    return t.strip()
 
 def display_verdict(verdict_text, label="ONE-LINE VERDICT · 한 줄 판결"):
     """스크린샷 공유를 염두에 둔 한 줄 판결 카드를 그린다."""
