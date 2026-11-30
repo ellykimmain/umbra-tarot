@@ -6,7 +6,7 @@ import re
 import time
 import requests
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 from zoneinfo import ZoneInfo
 
@@ -492,6 +492,189 @@ def extract_moon_nakshatra(chart):
     return result if result["nakshatra"] else None
 
 
+# ── 베딕 간이 계산 (jyotishganit 전체 차트가 실패할 때) ─────────────────────
+
+SIGN_BY_INDEX = [
+    "Aries", "Taurus", "Gemini", "Cancer", "Leo", "Virgo",
+    "Libra", "Scorpio", "Sagittarius", "Capricorn", "Aquarius", "Pisces",
+]
+
+NAKSHATRA_NAMES = [
+    "Ashwini", "Bharani", "Krittika", "Rohini", "Mrigashira", "Ardra",
+    "Punarvasu", "Pushya", "Ashlesha", "Magha", "Purva Phalguni",
+    "Uttara Phalguni", "Hasta", "Chitra", "Swati", "Vishakha", "Anuradha",
+    "Jyeshtha", "Mula", "Purva Ashadha", "Uttara Ashadha", "Shravana",
+    "Dhanishta", "Shatabhisha", "Purva Bhadrapada", "Uttara Bhadrapada",
+    "Revati",
+]
+
+VIMSHOTTARI_ORDER = [
+    "Ketu", "Venus", "Sun", "Moon", "Mars", "Rahu", "Jupiter",
+    "Saturn", "Mercury",
+]
+
+VIMSHOTTARI_YEARS = {
+    "Ketu": 7, "Venus": 20, "Sun": 6, "Moon": 10, "Mars": 7,
+    "Rahu": 18, "Jupiter": 16, "Saturn": 19, "Mercury": 17,
+}
+
+
+def _approx_ayanamsa(birth_dt):
+    """표준 라히리 아얀암사 근사값 (2000년 23.85°, 연 0.01397° 증가)."""
+
+    return 23.85 + (birth_dt.year - 2000) * 0.01397
+
+
+def _next_lord(lord):
+    return VIMSHOTTARI_ORDER[(VIMSHOTTARI_ORDER.index(lord) + 1) % 9]
+
+
+def compute_vimshottari_from_moon(birth_dt, moon_sidereal, nakshatra_index):
+    """달의 사이드리얼 경도에서 현재 비므쇼타리 대주기·소주기를 직접 계산한다."""
+
+    try:
+        span = 360.0 / 27.0
+        lord = VIMSHOTTARI_ORDER[nakshatra_index % 9]
+        elapsed_ratio = (moon_sidereal % span) / span
+        start = birth_dt - timedelta(
+            days=VIMSHOTTARI_YEARS[lord] * 365.25636 * elapsed_ratio
+        )
+
+        now_local = datetime.now(KST).replace(tzinfo=None)
+        current_lord = lord
+
+        for _ in range(9):
+            maha_days = VIMSHOTTARI_YEARS[current_lord] * 365.25636
+            end = start + timedelta(days=maha_days)
+
+            if start <= now_local < end:
+                sub_lord = current_lord
+                sub_start = start
+
+                for _ in range(9):
+                    sub_end = sub_start + timedelta(
+                        days=maha_days * VIMSHOTTARI_YEARS[sub_lord] / 120.0
+                    )
+
+                    if sub_start <= now_local < sub_end:
+                        return {
+                            "maha": current_lord,
+                            "maha_start": start,
+                            "maha_end": end,
+                            "antar": sub_lord,
+                            "antar_start": sub_start,
+                            "antar_end": sub_end,
+                        }
+
+                    sub_start = sub_end
+                    sub_lord = _next_lord(sub_lord)
+
+                return {
+                    "maha": current_lord,
+                    "maha_start": start,
+                    "maha_end": end,
+                    "antar": None,
+                }
+
+            start = end
+            current_lord = _next_lord(current_lord)
+
+        return None
+
+    except Exception:
+        return None
+
+
+def build_vedic_fallback_lines(birth_dt, coords):
+    """skyfield 행성력으로 상승궁·달의 나크샤트라·현행 다샤를 직접 구한다.
+
+    jyotishganit이 스피카 카탈로그를 받지 못하는 등 전체 차트 계산이
+    실패할 때 쓰는 두 번째 경로다. 표준 라히리 아얀암사를 근사로 적용한다.
+    """
+
+    try:
+        from jyotishganit.core.astronomical import (
+            skyfield_time_from_datetime,
+            get_ephemeris,
+            calculate_ascendant,
+        )
+
+        ayanamsa = _approx_ayanamsa(birth_dt)
+        moment = skyfield_time_from_datetime(birth_dt, coords["tz"])
+
+        lines = []
+
+        ascendant = calculate_ascendant(
+            moment, coords["lat"], coords["lon"], ayanamsa
+        ) % 360
+        asc_sign = SIGN_BY_INDEX[int(ascendant // 30)]
+        lines.append(
+            f"- 상승궁(Lagna): {_sign_label(asc_sign)} {ascendant % 30:.1f}°"
+        )
+
+        ephemeris = get_ephemeris()
+        moon_position = ephemeris["earth"].at(moment).observe(ephemeris["moon"]).apparent()
+        _, moon_lon, _ = moon_position.ecliptic_latlon()
+
+        moon_sidereal = (moon_lon.degrees - ayanamsa) % 360
+        span = 360.0 / 27.0
+        nak_index = int(moon_sidereal // span)
+        pada = int((moon_sidereal % span) // (span / 4.0)) + 1
+        moon_sign = SIGN_BY_INDEX[int(moon_sidereal // 30)]
+
+        lines.append(
+            f"- 달의 나크샤트라: {NAKSHATRA_NAMES[nak_index]} {pada}파다 "
+            f"(달의 별자리: {_sign_label(moon_sign)})"
+        )
+
+        dasha = compute_vimshottari_from_moon(birth_dt, moon_sidereal, nak_index)
+
+        if dasha and dasha.get("maha"):
+            dasha_line = (
+                f"- 현행 비므쇼타리 다샤: {_dasha_label(dasha['maha'])} 대주기"
+                f" {_fmt_date(dasha['maha_start'])}~{_fmt_date(dasha['maha_end'])}"
+            )
+
+            if dasha.get("antar"):
+                dasha_line += (
+                    f" / {_dasha_label(dasha['antar'])} 소주기"
+                    f"({_fmt_date(dasha['antar_start'])}~{_fmt_date(dasha['antar_end'])})"
+                )
+
+            lines.append(dasha_line)
+
+        return lines
+
+    except Exception:
+        return []
+
+def _build_vedic_fallback_text(birth_dt, coords, time_known):
+    """전체 차트 계산이 실패했을 때의 베딕 대체 블록."""
+
+    fallback = build_vedic_fallback_lines(birth_dt, coords)
+
+    if not fallback:
+        return "[베딕 데이터: 계산 중 오류가 발생했습니다.]"
+
+    if time_known:
+        header = "[베딕 점성술 (Jyotisha) · 간이 계산: 표준 라히리 아얀암사 근사]"
+    else:
+        header = (
+            "[베딕 점성술 (Jyotisha) · 간이 계산 · "
+            "출생시간 미상으로 정오 기준 근사값]"
+        )
+
+    lines = [header, ""] + fallback
+
+    if not time_known:
+        lines.append(
+            "※ 상승궁과 다샤는 출생시간 미상으로 정오 기준 근사값이므로 "
+            "확정된 사실처럼 단정하지 말고 '경향'으로만 언급하라."
+        )
+
+    return "\n".join(lines)
+
+
 def get_vedic_data(year, month, day, hour_str, city_name):
     if not VEDIC_AVAILABLE:
         return "\n[베딕 데이터: 현재 계산 라이브러리를 사용할 수 없습니다.]"
@@ -511,6 +694,8 @@ def get_vedic_data(year, month, day, hour_str, city_name):
     coords = CITY_COORDS[city_name]
     birth_dt = datetime(year, month, day, hr, mn, 0)
 
+    chart = None
+
     try:
         chart = calculate_birth_chart(
             birth_date=birth_dt,
@@ -518,7 +703,14 @@ def get_vedic_data(year, month, day, hour_str, city_name):
             longitude=coords["lon"],
             timezone_offset=coords["tz"],
         )
+    except Exception:
+        chart = None
 
+    # 전체 차트 계산(스피카 카탈로그 등)이 막히면 행성력으로 직접 구한 간이값으로 넘어간다
+    if chart is None:
+        return _build_vedic_fallback_text(birth_dt, coords, time_known)
+
+    try:
         lines = ["[베딕 점성술 (Jyotisha) 주요 행성 위치]"]
 
         if not time_known:
@@ -535,7 +727,7 @@ def get_vedic_data(year, month, day, hour_str, city_name):
                     lines.append(f"- {p_name}: {p_sign}")
 
         if len(lines) == 1:
-            return "[베딕 데이터: 행성 위치를 읽지 못했습니다.]"
+            return _build_vedic_fallback_text(birth_dt, coords, time_known)
 
         # ── 심화: 상승궁 · 달의 나크샤트라 · 현행 다샤 ──────────────────
         extra = ["[베딕 점성술 심화]"]
@@ -603,7 +795,7 @@ def get_vedic_data(year, month, day, hour_str, city_name):
         return "\n".join(lines)
 
     except Exception:
-        return "[베딕 데이터: 계산 중 오류가 발생했습니다.]"
+        return _build_vedic_fallback_text(birth_dt, coords, time_known)
 
 
 # =========================================================
@@ -1859,12 +2051,14 @@ if selected_product_id == "FREE":
                     f"</div>"
                 )
 
-            element_block = f"""
-            <div style="border-top: 1px solid rgba(255,255,255,0.05); margin-top: 18px; padding-top: 16px;">
-                <div style="color:#94a3b8; font-size:0.68rem; letter-spacing:1px; text-align:center; margin-bottom:10px;">FIVE ELEMENTS · 오행 분포 ({element_profile['total']}자)</div>
-                <div style="display: flex; justify-content: space-around; text-align:center;">{element_cells}</div>
-            </div>
-            """
+            # 한 줄 HTML로 붙인다: 줄바꿈 뒤 4칸 들여쓰기가 코드블록으로 해석되는 것을 막는다
+            element_block = (
+                '<div style="border-top: 1px solid rgba(255,255,255,0.05); margin-top: 18px; padding-top: 16px;">'
+                '<div style="color:#94a3b8; font-size:0.68rem; letter-spacing:1px; text-align:center; margin-bottom:10px;">'
+                f"FIVE ELEMENTS · 오행 분포 ({element_profile['total']}자)</div>"
+                '<div style="display: flex; justify-content: space-around; text-align:center;">'
+                f"{element_cells}</div></div>"
+            )
         else:
             element_block = ""
 
